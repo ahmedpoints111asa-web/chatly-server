@@ -31,10 +31,17 @@ const server = http.createServer(async (q, r) => {
       return r.end('<meta name=viewport content="width=device-width"><body style="font-family:sans-serif;text-align:center;padding:40px;background:#0b141a;color:#fff"><h2>Signed in ✅</h2><p>Opening Chatly…</p><a style="color:#25d366" href="' + dest + '">Tap here if the app does not open</a><script>location.href=' + JSON.stringify(dest) + '</script>');
     } catch (e) { r.writeHead(500); return r.end('Sign-in failed'); }
   }
+  if (u.pathname === '/' || u.pathname === '/index.html') { try { const f = require('fs').readFileSync(require('path').join(__dirname, 'index.html')); r.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' }); return r.end(f); } catch (e) { } }
   r.writeHead(200); r.end('Chatly server OK');
 });
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 3 * 1024 * 1024 });
+const claims = new Map(); // name -> key hash (memory; resets when the free server restarts)
+const queue = new Map(); // user -> [msg] for offline DM recipients (memory only)
+const sha = x => crypto.createHash('sha256').update(String(x)).digest('hex');
+const online = u => { for (const c of wss.clients) if (c.user === u && c.readyState === 1) return true; return false; };
+const presence = (ws, on) => { for (const [room, set] of rooms) if (set.has(ws)) for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify({ t: 'pres', room, user: ws.user, on })); };
 const rooms = new Map();
+const known = new Set(); // every name that ever connected since the server started
 const pending = new Map(); // user -> invites waiting for them (memory only)
 const leaveAll = ws => { for (const s of rooms.values()) s.delete(ws); };
 const ice = () => { const l = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
@@ -49,11 +56,14 @@ wss.on('connection', ws => {
       const user = String(m.user || '').slice(0, 30).toLowerCase();
       const ok = m.token && m.token === sign(user);
       if (E.REQUIRE_GOOGLE === '1' && !ok) { ws.send(JSON.stringify({ t: 'authfail' })); return ws.close(); }
-      ws.user = user; ws.verified = !!ok;
+      if (!user) return ws.close();
+      if (!ok && m.key) { const h = sha(m.key); if (claims.has(user) && claims.get(user) !== h) { ws.send(JSON.stringify({ t: 'nametaken' })); return ws.close(); } claims.set(user, h); }
+      ws.user = user; ws.verified = !!ok; known.add(user);
       for (const iv of (pending.get(user) || [])) ws.send(JSON.stringify(iv)); pending.delete(user);
       ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!E.GOOGLE_CLIENT_ID, verified: ws.verified })); return;
     }
     if (!ws.user) return;
+    if (m.t === 'exists') { const n = String(m.name || '').toLowerCase().slice(0, 30); ws.send(JSON.stringify({ t: 'exists', name: n, ok: known.has(n) || online(n) })); return; }
     if (m.t === 'invite') {
       const to = String(m.to || '').toLowerCase().slice(0, 30), room = String(m.room || '').slice(0, 60);
       if (!to || !room.startsWith('dm:') || !room.split(':').includes(ws.user) || !room.split(':').includes(to)) return;
@@ -62,19 +72,23 @@ wss.on('connection', ws => {
       if (!sent) { const l = pending.get(to) || []; if (l.length < 50) l.push(iv); pending.set(to, l); }
       return;
     }
-    if (m.t === 'join') { const room = String(m.room).slice(0, 60); if (!rooms.has(room)) rooms.set(room, new Set()); rooms.get(room).add(ws); return; }
+    if (m.t === 'join') { const room = String(m.room).slice(0, 60); if (!rooms.has(room)) rooms.set(room, new Set()); rooms.get(room).add(ws);
+      const q = queue.get(ws.user); if (q) { const keep = []; for (const x of q) { if (x.room === room) ws.send(JSON.stringify(x)); else keep.push(x); } keep.length ? queue.set(ws.user, keep) : queue.delete(ws.user); }
+      for (const c of rooms.get(room)) if (c !== ws && c.readyState === 1) { ws.send(JSON.stringify({ t: 'pres', room, user: c.user, on: true })); c.send(JSON.stringify({ t: 'pres', room, user: ws.user, on: true })); }
+      return; }
     const room = String(m.room || '').slice(0, 60); const set = rooms.get(room);
     if (!set || !set.has(ws)) return;
     if (m.t === 'msg') {
-      m.from = ws.user; m.ts = Date.now(); m.text = String(m.text || '').slice(0, 4000);
+      m.from = ws.user; m.ts = Date.now(); m.text = String(m.text || '').slice(0, 4000); if (m.data && String(m.data).length > 2800000) return;
       for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
+      if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !online(other)) { const l = queue.get(other) || []; if (l.length < 200) l.push(m); queue.set(other, l); } }
       ws.send(JSON.stringify({ t: 'sent', room, id: m.id }));
-    } else if (['typing', 'react', 'dlv', 'del', 'sig'].includes(m.t)) {
+    } else if (['typing', 'react', 'dlv', 'del', 'sig', 'read', 'edit'].includes(m.t)) {
       m.from = ws.user;
       for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
     }
   });
-  ws.on('close', () => leaveAll(ws));
+  ws.on('close', () => { presence(ws, false); leaveAll(ws); });
 });
 setInterval(() => wss.clients.forEach(c => { if (!c.alive) return c.terminate(); c.alive = false; c.ping(); }), 30000);
 server.listen(E.PORT || 8080, () => console.log('Chatly server listening'));
