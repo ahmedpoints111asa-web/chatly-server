@@ -21,7 +21,7 @@ const E = process.env;
 /* ---------------- persistent store (JSON file) ---------------- */
 const DATA_DIR = process.env.CHATLY_DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
-let DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [], stories: [] };
+let DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [], stories: [], friendships: [], friendRequests: [], blockedBy: {} };
 try { const raw = fs.readFileSync(DB_PATH, 'utf8'); const p = JSON.parse(raw); if (p && typeof p === 'object') DB = Object.assign(DB, p); } catch (e) { /* first run */ }
 let saveT = null;
 function saveDB() { clearTimeout(saveT); saveT = setTimeout(() => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = DB_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(DB)); fs.renameSync(tmp, DB_PATH); } catch (e) { console.error('db save failed', e.message); } }, 200); }
@@ -60,6 +60,40 @@ function usernameError(name, exceptName) {
 }
 function pruneStories() { const cut = Date.now() - 24 * 60 * 60 * 1000; DB.stories = (Array.isArray(DB.stories) ? DB.stories : []).filter(x => x && x.ts > cut); return DB.stories; }
 function publicStory(x, me) { return { id: x.id, from: x.from, display: x.display || x.from, photo: x.photo || null, text: x.text || '', image: x.image || null, ts: x.ts, seen: !!(me && (x.seenBy || []).includes(me)), seenCount: (x.seenBy || []).length }; }
+/* ---------------- friends (username-only DMs) ---------------- */
+DB.friendships = Array.isArray(DB.friendships) ? DB.friendships : [];
+DB.friendRequests = Array.isArray(DB.friendRequests) ? DB.friendRequests : [];
+DB.blockedBy = DB.blockedBy && typeof DB.blockedBy === 'object' ? DB.blockedBy : {};
+const pairKey = (a, b) => [a, b].sort().join(':');
+const areFriends = (a, b) => !!a && !!b && a !== b && DB.friendships.some(f => pairKey(f.a, f.b) === pairKey(a, b));
+const pendingReq = (from, to) => DB.friendRequests.find(r => r.from === from && r.to === to && r.status === 'pending');
+const rejectedReq = (from, to) => DB.friendRequests.some(r => r.from === from && r.to === to && r.status === 'rejected');
+function friendState(me, other) {
+  if (!me || !other || me === other) return 'self';
+  if (isBlockedBy(me, other) || isBlockedBy(other, me)) return 'blocked';
+  if (areFriends(me, other)) return 'friends';
+  if (pendingReq(me, other)) return 'pending_sent';
+  if (pendingReq(other, me)) return 'pending_received';
+  if (rejectedReq(me, other) || rejectedReq(other, me)) return 'rejected';
+  return 'none';
+}
+const userExists = n => !!DB.users[n] || known.has(n) || online(n);
+function profileOf(name, me) {
+  const u = DB.users[name];
+  const myFriends = new Set(DB.friendships.filter(f => f.a === me || f.b === me).map(f => f.a === me ? f.b : f.a));
+  const theirFriends = DB.friendships.filter(f => f.a === name || f.b === name).map(f => f.a === name ? f.b : f.a);
+  return { name, username: name, display: u ? (u.display || name) : name, photo: u ? (u.photo || null) : null, bio: u ? (u.bio || '') : '', online: online(name), state: friendState(me, name), mutual: theirFriends.filter(x => myFriends.has(x)).length };
+}
+function friendsPayload(me) {
+  const friends = DB.friendships.filter(f => f.a === me || f.b === me).map(f => profileOf(f.a === me ? f.b : f.a, me)).sort((a,b)=>(b.online-a.online)||a.name.localeCompare(b.name));
+  const incoming = DB.friendRequests.filter(r => r.to === me && r.status === 'pending').map(r => Object.assign(profileOf(r.from, me), { ts: r.ts }));
+  const outgoing = DB.friendRequests.filter(r => r.from === me && r.status === 'pending').map(r => Object.assign(profileOf(r.to, me), { ts: r.ts }));
+  return { t: 'friends', friends, incoming, outgoing };
+}
+function sendToUser(user, obj) { const payload = JSON.stringify(obj); for (const c of wss.clients) if (c.user === user && c.readyState === 1) c.send(payload); }
+function syncFriends(a, b, event) {
+  for (const u of [a, b]) if (u) sendToUser(u, Object.assign(friendsPayload(u), { event: event || 'sync', peer: u === a ? b : a }));
+}
 function sendJSON(r, code, obj) { const b = JSON.stringify(obj); r.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache', 'access-control-allow-origin': '*' }); r.end(b); }
 function readBody(q, max = 65536) {
   return new Promise((res, rej) => {
@@ -240,6 +274,10 @@ const server = http.createServer(async (q, r) => {
         for (const list of Object.values(DB.channelMsgs || {})) for (const m of list) if (m.from === old) m.from = name;
         for (const st of pruneStories()) if (st.from === old) st.from = name;
         for (const rep2 of (DB.reports || [])) { if (rep2.from === old) rep2.from = name; if (rep2.user === old) rep2.user = name; }
+        for (const f of DB.friendships) { if (f.a === old) f.a = name; if (f.b === old) f.b = name; }
+        for (const r2 of DB.friendRequests) { if (r2.from === old) r2.from = name; if (r2.to === old) r2.to = name; }
+        if (DB.blockedBy[old]) { DB.blockedBy[name] = DB.blockedBy[old]; delete DB.blockedBy[old]; }
+        for (const k of Object.keys(DB.blockedBy)) DB.blockedBy[k] = DB.blockedBy[k].map(x => x === old ? name : x);
         known.delete(old); known.add(name);
       }
       a.user.usernameChosen = true; saveDBNow();
@@ -265,7 +303,7 @@ const server = http.createServer(async (q, r) => {
       return sendJSON(r, 200, { ok: true, exportedAt: new Date().toISOString(), user: publicUser(a.user),
         sessions: DB.sessions.filter(x => x.user === me).map(x => ({ created: x.created, lastSeen: x.lastSeen, ua: x.ua })),
         channels: DB.channels.filter(c => c.admin === me || (c.subs || []).includes(me)).map(c => channelPublic(c, me)),
-        stories: pruneStories().filter(x => x.from === me).map(x => publicStory(x, me)) });
+        stories: pruneStories().filter(x => x.from === me).map(x => publicStory(x, me)), friends: friendsPayload(me).friends.map(f => f.name) });
     }
     if (u.pathname === '/api/stories' && q.method === 'GET') {
       const a = authOf(q, { token: u.searchParams.get('token') });
@@ -360,13 +398,13 @@ const presence = (ws, on) => { for (const [room, set] of rooms) if (set.has(ws))
 const rooms = new Map();
 const known = new Set(); // every name that ever connected since the server started
 const pending = new Map(); // user -> invites waiting for them (memory only)
-const blocks = new Map(); // blocker -> Set(blocked names), memory only (clients re-sync on connect)
+const blocks = new Map(Object.entries(DB.blockedBy || {}).map(([k, v]) => [k, new Set(Array.isArray(v) ? v : [])])); // persisted in DB, clients also re-sync on connect
 const isBlockedBy = (blocker, name) => !!(blocks.get(blocker) && blocks.get(blocker).has(name));
 function peopleListFor(me) {
   const out = new Map();
   for (const u of Object.values(DB.users)) if (!u.googleEmail || u.usernameChosen) out.set(u.name, { name: u.name, display: u.display || u.name, photo: u.photo || null, bio: u.bio || '', online: online(u.name) });
   for (const n of known) if (!out.has(n)) out.set(n, { name: n, display: n, online: online(n) });
-  return [...out.values()].filter(p => p.name !== me).sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name)).slice(0, 100);
+  return [...out.values()].filter(p => p.name !== me).map(p => Object.assign(p, { username: p.name, state: friendState(me, p.name), mutual: profileOf(p.name, me).mutual })).sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name)).slice(0, 100);
 }
 function roomMemberNames(room) {
   const set = rooms.get(room); if (!set) return [];
@@ -389,23 +427,93 @@ wss.on('connection', ws => {
     if (m.t === 'hello') {
       const user = String(m.user || '').slice(0, 30).toLowerCase();
       // Session token (account / Google sign-in) takes precedence.
-      if (m.token) { const s = findSession(m.token); if (s && DB.users[s.user]) { ws.user = s.user; ws.sessionId = s.id; ws.verified = true; known.add(ws.user); ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: true })); return; } /* invalid token: fall through to legacy name+key */ }
+      if (m.token) { const s = findSession(m.token); if (s && DB.users[s.user]) { ws.user = s.user; ws.sessionId = s.id; ws.verified = true; known.add(ws.user); ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: true })); ws.send(JSON.stringify(friendsPayload(ws.user))); return; } /* invalid token: fall through to legacy name+key */ }
       const ok = m.token && m.token === sign(user);
       if (E.REQUIRE_GOOGLE === '1' && !ok) { ws.send(JSON.stringify({ t: 'authfail' })); return ws.close(); }
       if (!user) return ws.close();
       if (!ok && m.key) { const h = sha(m.key); if (claims.has(user) && claims.get(user) !== h) { ws.send(JSON.stringify({ t: 'nametaken' })); return ws.close(); } claims.set(user, h); }
       ws.user = user; ws.verified = !!ok; known.add(user);
       for (const iv of (pending.get(user) || [])) ws.send(JSON.stringify(iv)); pending.delete(user);
-      ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: ws.verified })); return;
+      ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: ws.verified })); ws.send(JSON.stringify(friendsPayload(ws.user))); return;
     }
     if (!ws.user) return;
     if (m.t === 'exists') { const n = String(m.name || '').toLowerCase().slice(0, 30); ws.send(JSON.stringify({ t: 'exists', name: n, ok: known.has(n) || online(n) || !!DB.users[n] })); return; }
     if (m.t === 'people') { ws.send(JSON.stringify({ t: 'people', people: peopleListFor(ws.user) })); return; }
+    if (m.t === 'search') {
+      const q = cleanName(m.q);
+      const lev = (a, b) => { const d = Array.from({length: b.length + 1}, (_, i) => i); for (let i = 1; i <= a.length; i++) { let prev = d[0]; d[0] = i; for (let j = 1; j <= b.length; j++) { const t = d[j]; d[j] = Math.min(d[j] + 1, d[j-1] + 1, prev + (a[i-1] === b[j-1] ? 0 : 1)); prev = t; } } return d[b.length]; };
+      const score = name => {
+        if (!q) return 1;
+        if (name === q) return 100;
+        if (name.startsWith(q)) return 90 - Math.min(20, name.length - q.length);
+        const idx = name.indexOf(q); if (idx >= 0) return 75 - idx;
+        // subsequence
+        let i = 0; for (const ch of name) if (ch === q[i]) i++;
+        if (i === q.length) return 55;
+        const d = lev(q, name); if (d <= Math.max(1, Math.floor(q.length / 3))) return 60 - d * 8;
+        const d2 = lev(q, name.slice(0, q.length)); if (d2 <= (q.length >= 4 ? 2 : 1)) return 50 - d2 * 4;
+        return 0;
+      };
+      const names = new Set([...Object.keys(DB.users), ...known]);
+      const results = [...names].filter(n => n !== ws.user).map(n => [score(n), n]).filter(x => x[0] > 0)
+        .sort((a, b) => b[0] - a[0] || a[1].localeCompare(b[1])).slice(0, 20)
+        .map(x => Object.assign(profileOf(x[1], ws.user), { score: x[0] }));
+      ws.send(JSON.stringify({ t: 'search', q, results })); return;
+    }
+    if (m.t === 'lookup') {
+      const n = cleanName(m.name);
+      if (!n) { ws.send(JSON.stringify({ t: 'lookup', name: n, ok: false, error: 'empty' })); return; }
+      if (n === ws.user) { ws.send(JSON.stringify({ t: 'lookup', name: n, ok: false, error: 'self', profile: profileOf(n, ws.user) })); return; }
+      if (!userExists(n)) { ws.send(JSON.stringify({ t: 'lookup', name: n, ok: false, error: 'not_found' })); return; }
+      ws.send(JSON.stringify({ t: 'lookup', name: n, ok: true, profile: profileOf(n, ws.user) })); return;
+    }
+    if (m.t === 'friends') { ws.send(JSON.stringify(friendsPayload(ws.user))); return; }
+    if (m.t === 'friend-request') {
+      const to = cleanName(m.to);
+      const fail = error => ws.send(JSON.stringify({ t: 'friend-error', error, peer: to, state: to ? friendState(ws.user, to) : 'none' }));
+      if (!to || to === ws.user) return fail('self');
+      if (RESERVED_NAMES.has(to) || to === 'bot') return fail('reserved');
+      if (!userExists(to)) return fail('not_found');
+      if (isBlockedBy(ws.user, to) || isBlockedBy(to, ws.user)) return fail('blocked');
+      if (areFriends(ws.user, to)) return fail('already_friends');
+      if (pendingReq(ws.user, to)) return fail('already_pending');
+      if (pendingReq(to, ws.user)) return fail('pending_received');
+      DB.friendRequests = DB.friendRequests.filter(r => !(r.from === ws.user && r.to === to && r.status === 'rejected'));
+      DB.friendRequests.push({ id: rid(), from: ws.user, to, ts: Date.now(), status: 'pending' }); saveDBNow();
+      syncFriends(ws.user, to, 'request'); return;
+    }
+    if (m.t === 'friend-accept') {
+      const from = cleanName(m.from); const r = pendingReq(from, ws.user);
+      if (!r) { ws.send(JSON.stringify({ t: 'friend-error', error: 'no_request', peer: from })); return; }
+      if (isBlockedBy(ws.user, from) || isBlockedBy(from, ws.user)) { ws.send(JSON.stringify({ t: 'friend-error', error: 'blocked', peer: from })); return; }
+      DB.friendRequests = DB.friendRequests.filter(x => x !== r && !(x.from === ws.user && x.to === from && x.status === 'pending'));
+      if (!areFriends(ws.user, from)) DB.friendships.push({ a: ws.user, b: from, ts: Date.now() });
+      saveDBNow(); syncFriends(ws.user, from, 'accepted'); return;
+    }
+    if (m.t === 'friend-reject') {
+      const from = cleanName(m.from); const r = pendingReq(from, ws.user);
+      if (r) { r.status = 'rejected'; r.ts = Date.now(); saveDBNow(); }
+      syncFriends(ws.user, from, 'rejected'); return;
+    }
+    if (m.t === 'friend-cancel') {
+      const to = cleanName(m.to);
+      DB.friendRequests = DB.friendRequests.filter(r => !(r.from === ws.user && r.to === to && r.status === 'pending'));
+      saveDBNow(); syncFriends(ws.user, to, 'cancelled'); return;
+    }
+    if (m.t === 'friend-remove') {
+      const other = cleanName(m.user);
+      DB.friendships = DB.friendships.filter(f => pairKey(f.a, f.b) !== pairKey(ws.user, other));
+      saveDBNow(); syncFriends(ws.user, other, 'removed'); return;
+    }
     if (m.t === 'block') {
       const target = String(m.user || '').toLowerCase().slice(0, 30);
       if (target && target !== ws.user) {
         if (!blocks.has(ws.user)) blocks.set(ws.user, new Set());
-        if (m.on) blocks.get(ws.user).add(target); else blocks.get(ws.user).delete(target);
+        if (m.on) { blocks.get(ws.user).add(target);
+          DB.friendships = DB.friendships.filter(f => pairKey(f.a, f.b) !== pairKey(ws.user, target));
+          DB.friendRequests = DB.friendRequests.filter(r => !((r.from === ws.user && r.to === target) || (r.from === target && r.to === ws.user)));
+        } else blocks.get(ws.user).delete(target);
+        DB.blockedBy[ws.user] = [...blocks.get(ws.user)]; saveDBNow(); syncFriends(ws.user, target, m.on ? 'blocked' : 'unblocked');
       }
       return;
     }
@@ -449,6 +557,7 @@ wss.on('connection', ws => {
     if (m.t === 'invite') {
       const to = String(m.to || '').toLowerCase().slice(0, 30), room = String(m.room || '').slice(0, 60);
       if (!to || !(room.startsWith('room:') || room.startsWith('ch:') || (room.startsWith('dm:') && room.split(':').includes(ws.user) && room.split(':').includes(to)))) return;
+      if (room.startsWith('dm:') && !areFriends(ws.user, to)) { ws.send(JSON.stringify({ t: 'friend-required', room, peer: to, state: friendState(ws.user, to) })); return; }
       const iv = { t: 'invite', from: ws.user, room }; let sent = false;
       for (const c of wss.clients) if (c.user === to && c.readyState === 1) { c.send(JSON.stringify(iv)); sent = true; }
       if (!sent) { const l = pending.get(to) || []; if (l.length < 50) l.push(iv); pending.set(to, l); }
@@ -486,11 +595,14 @@ wss.on('connection', ws => {
         return;
       }
       m.from = ws.user; m.ts = Date.now(); m.text = String(m.text || '').slice(0, 4000); if (m.data && String(m.data).length > 2800000) return;
-      if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && isBlockedBy(other, ws.user)) { ws.send(JSON.stringify({ t: 'sent', room, id: m.id })); return; } }
+      if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user);
+        if (other && isBlockedBy(other, ws.user)) { ws.send(JSON.stringify({ t: 'sent', room, id: m.id })); return; }
+        if (other && !areFriends(ws.user, other)) { ws.send(JSON.stringify({ t: 'friend-required', room, peer: other, id: m.id, state: friendState(ws.user, other) })); return; } }
       for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
       if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !online(other)) { const l = queue.get(other) || []; if (l.length < 200) l.push(m); queue.set(other, l); } }
       ws.send(JSON.stringify({ t: 'sent', room, id: m.id }));
     } else if (['typing', 'react', 'dlv', 'del', 'sig', 'read', 'edit'].includes(m.t)) {
+      if (room.startsWith('dm:') && ['typing', 'react', 'edit', 'sig'].includes(m.t)) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !areFriends(ws.user, other)) { if (m.t === 'sig') ws.send(JSON.stringify({ t: 'friend-required', room, peer: other, state: friendState(ws.user, other) })); return; } }
       if (room.startsWith('ch:') && ['typing', 'react'].includes(m.t)) { /* subscribers may react/typing in channels */ }
       m.from = ws.user;
       for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
