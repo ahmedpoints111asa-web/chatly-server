@@ -6,9 +6,10 @@
 //   PUBLIC_URL        e.g. https://chatly.onrender.com (needed for Google OAuth redirect)
 //   REQUIRE_GOOGLE=1  only allow verified Google users
 //   TURN_URL, TURN_USER, TURN_PASS   your own TURN server for calls across strict networks
-// Data: accounts, sessions and channels are stored in ./data/db.json (created on first write).
-//       On free Render hosting the disk is ephemeral, so accounts/channels reset if the
-//       service restarts or redeploys. For durable data attach a Render Disk or an external DB.
+// Data: accounts, sessions, channels and stories are stored in $CHATLY_DATA_DIR/db.json
+//       (default ./data/db.json). On free Render hosting the disk is ephemeral, so data
+//       resets on restart/redeploy unless CHATLY_DATA_DIR points at a persistent disk
+//       (e.g. a Render Disk mounted at /data) or this store is replaced by an external DB.
 const { WebSocketServer } = require('ws');
 const http = require('http');
 const crypto = require('crypto');
@@ -18,9 +19,9 @@ const { URL } = require('url');
 const E = process.env;
 
 /* ---------------- persistent store (JSON file) ---------------- */
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.CHATLY_DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
-let DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [] };
+let DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [], stories: [] };
 try { const raw = fs.readFileSync(DB_PATH, 'utf8'); const p = JSON.parse(raw); if (p && typeof p === 'object') DB = Object.assign(DB, p); } catch (e) { /* first run */ }
 let saveT = null;
 function saveDB() { clearTimeout(saveT); saveT = setTimeout(() => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = DB_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(DB)); fs.renameSync(tmp, DB_PATH); } catch (e) { console.error('db save failed', e.message); } }, 200); }
@@ -49,11 +50,20 @@ function findSession(token) {
   s.lastSeen = Date.now(); saveDB();
   return s;
 }
-function publicUser(u) { return { name: u.name, display: u.display || u.name, photo: u.photo || null, email: u.email || null, google: !!u.googleEmail }; }
+function publicUser(u) { return { name: u.name, display: u.display || u.name, photo: u.photo || null, bio: u.bio || '', email: u.email || null, google: !!u.googleEmail, usernameChosen: !!u.usernameChosen, needsUsername: !!u.googleEmail && !u.usernameChosen }; }
+const RESERVED_NAMES = new Set(['bot', 'chatly', 'admin', 'system', 'support']);
+function usernameError(name, exceptName) {
+  if (!/^[a-z0-9._-]{3,30}$/.test(name)) return 'Username must be 3-30 characters: lowercase letters, numbers, dot, underscore or dash.';
+  if (RESERVED_NAMES.has(name)) return 'That username is reserved. Try another one.';
+  if (DB.users[name] && name !== exceptName) return 'That username is taken. Try another one.';
+  return null;
+}
+function pruneStories() { const cut = Date.now() - 24 * 60 * 60 * 1000; DB.stories = (Array.isArray(DB.stories) ? DB.stories : []).filter(x => x && x.ts > cut); return DB.stories; }
+function publicStory(x, me) { return { id: x.id, from: x.from, display: x.display || x.from, photo: x.photo || null, text: x.text || '', image: x.image || null, ts: x.ts, seen: !!(me && (x.seenBy || []).includes(me)), seenCount: (x.seenBy || []).length }; }
 function sendJSON(r, code, obj) { const b = JSON.stringify(obj); r.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache', 'access-control-allow-origin': '*' }); r.end(b); }
-function readBody(q) {
+function readBody(q, max = 65536) {
   return new Promise((res, rej) => {
-    let b = ''; q.on('data', c => { b += c; if (b.length > 65536) { q.destroy(); rej(new Error('too large')); } });
+    let b = ''; q.on('data', c => { b += c; if (b.length > max) { q.destroy(); rej(new Error('too large')); } });
     q.on('end', () => { try { res(b ? JSON.parse(b) : {}); } catch (e) { rej(new Error('bad json')); } });
     q.on('error', rej);
   });
@@ -86,8 +96,15 @@ function linkGoogleUser(info) {
   let n = 1;
   while (DB.users[name] && DB.users[name].googleEmail !== email) { name = (baseName + n).slice(0, 30); n++; }
   let u = DB.users[name];
-  if (!u) { u = { name, display: info.name || name, photo: info.picture || null, email, googleEmail: email, created: Date.now() }; DB.users[name] = u; }
-  else { u.googleEmail = email; u.email = email; if (info.picture) u.photo = info.picture; if (info.name) u.display = info.name; }
+  if (!u) { u = { name, display: info.name || name, photo: info.picture || null, email, googleEmail: email, usernameChosen: false, created: Date.now() }; DB.users[name] = u; }
+  else {
+    const wasPasswordAccount = !!u.passHash;
+    u.googleEmail = email; u.email = email; if (info.picture && !u.photo) u.photo = info.picture; if (info.name && !u.display) u.display = info.name;
+    // A pre-existing password account already chose its username at signup.
+    // A Google-created account from before this feature has only an auto-generated
+    // name, so it is asked to choose once (usernameChosen stays falsy).
+    if (wasPasswordAccount) u.usernameChosen = true;
+  }
   saveDB();
   return u;
 }
@@ -102,8 +119,28 @@ const server = http.createServer(async (q, r) => {
   const u = new URL(q.url, 'http://x');
   if (q.method === 'OPTIONS' && u.pathname.startsWith('/api/')) { r.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization' }); return r.end(); }
   try {
+    // --- PWA: manifest, service worker and icon (served here so deploy stays 2 files) ---
+    if (u.pathname === '/manifest.webmanifest') {
+      const manifest = { name: 'Chatly', short_name: 'Chatly', description: 'Chat with anyone, on any device.', start_url: '/', scope: '/', display: 'standalone', background_color: '#0b0d17', theme_color: '#0b0d17', icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }] };
+      r.writeHead(200, { 'content-type': 'application/manifest+json; charset=utf-8', 'cache-control': 'no-cache' }); return r.end(JSON.stringify(manifest));
+    }
+    if (u.pathname === '/icon.svg') {
+      r.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400' });
+      return r.end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f5bff"/><stop offset="1" stop-color="#27c4ee"/></linearGradient></defs><rect width="512" height="512" rx="110" fill="#0b0d17"/><path d="M256 92a150 150 0 1 0 88 266l70 34-20-74A150 150 0 0 0 256 92z" fill="url(#g)"/><circle cx="190" cy="250" r="24" fill="#fff"/><circle cx="256" cy="250" r="24" fill="#fff"/><circle cx="322" cy="250" r="24" fill="#fff"/></svg>');
+    }
+    if (u.pathname === '/sw.js') {
+      r.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'service-worker-allowed': '/' });
+      return r.end([
+        "const CACHE='chatly-v3';",
+        "self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(['/','/manifest.webmanifest','/icon.svg'])).then(()=>self.skipWaiting()));});",
+        "self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});",
+        "self.addEventListener('fetch',e=>{if(e.request.method!=='GET')return;const u=new URL(e.request.url);if(u.pathname.startsWith('/api/'))return;e.respondWith(fetch(e.request).then(r=>{const c=r.clone();caches.open(CACHE).then(x=>x.put(e.request,c));return r;}).catch(()=>caches.match(e.request).then(r=>r||caches.match('/'))));});",
+        "self.addEventListener('push',e=>{let d={title:'Chatly',body:'New message'};try{d=Object.assign(d,e.data?e.data.json():{});}catch(_){if(e.data)d.body=e.data.text();}e.waitUntil(self.registration.showNotification(d.title,{body:d.body,icon:'/icon.svg',badge:'/icon.svg',tag:d.tag||'chatly',data:{url:d.url||'/'}}));});",
+        "self.addEventListener('notificationclick',e=>{e.notification.close();const url=(e.notification.data&&e.notification.data.url)||'/';e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(cs=>{for(const c of cs){if('focus' in c)return c.focus();}return clients.openWindow(url);}));});"
+      ].join('\n'));
+    }
     // --- public config ---
-    if (u.pathname === '/api/config' && q.method === 'GET') return sendJSON(r, 200, { google: !!googleClientId(), googleClientId: googleClientId(), requireGoogle: E.REQUIRE_GOOGLE === '1' });
+    if (u.pathname === '/api/config' && q.method === 'GET') return sendJSON(r, 200, { google: !!googleClientId(), googleClientId: googleClientId(), requireGoogle: E.REQUIRE_GOOGLE === '1', features: { stories: true, pwa: true, googleUsernameChoice: true } });
     // --- Google Client ID setup (first-time setup is open on your own server; changing it later needs a signed-in session) ---
     if (u.pathname === '/api/config/google' && q.method === 'POST') {
       if (E.GOOGLE_CLIENT_ID) return sendJSON(r, 400, { error: 'Google Client ID is managed by the GOOGLE_CLIENT_ID environment variable.' });
@@ -135,7 +172,7 @@ const server = http.createServer(async (q, r) => {
       if (pw.length < 6) return sendJSON(r, 400, { error: 'Password must be at least 6 characters.' });
       if (DB.users[name]) return sendJSON(r, 400, { error: 'That name is taken. Try another one.' });
       const salt = crypto.randomBytes(16).toString('hex');
-      DB.users[name] = { name, display: String(body.display || name).slice(0, 40), photo: null, email: null, passHash: hashPass(pw, salt), salt, created: Date.now() };
+      DB.users[name] = { name, display: String(body.display || name).slice(0, 40), photo: null, bio: '', email: null, usernameChosen: true, passHash: hashPass(pw, salt), salt, created: Date.now() };
       saveDBNow();
       const { token, session } = newSession(name, q.headers['user-agent']);
       return sendJSON(r, 200, { ok: true, token, sessionId: session.id, user: publicUser(DB.users[name]) });
@@ -174,6 +211,66 @@ const server = http.createServer(async (q, r) => {
       if (!a) return sendJSON(r, 401, { error: 'Sign in first.' });
       DB.sessions = DB.sessions.filter(x => !(x.user === a.user.name && x.id === body.sessionId)); saveDB();
       return sendJSON(r, 200, { ok: true, signedOutSelf: body.sessionId === a.session.id });
+    }
+    // --- current account, Google username choice, profile, export ---
+    if (u.pathname === '/api/me' && q.method === 'GET') {
+      const a = authOf(q, { token: u.searchParams.get('token') });
+      if (!a) return sendJSON(r, 401, { error: 'Sign in first.' });
+      return sendJSON(r, 200, { ok: true, user: publicUser(a.user) });
+    }
+    if (u.pathname === '/api/username-available' && q.method === 'GET') {
+      const a = authOf(q, { token: u.searchParams.get('token') });
+      const name = cleanName(u.searchParams.get('name'));
+      const err = usernameError(name, a ? a.user.name : null);
+      return sendJSON(r, 200, { ok: !err, available: !err, name, error: err });
+    }
+    if (u.pathname === '/api/auth/choose-username' && q.method === 'POST') {
+      const body = await readBody(q); const a = authOf(q, body);
+      if (!a) return sendJSON(r, 401, { error: 'Sign in first.' });
+      if (!a.user.googleEmail) return sendJSON(r, 400, { error: 'Username choice is for Google accounts.' });
+      if (a.user.usernameChosen) return sendJSON(r, 400, { error: 'You already chose your username.' });
+      const name = cleanName(body.username);
+      const err = usernameError(name, a.user.name);
+      if (err) return sendJSON(r, 400, { error: err });
+      const old = a.user.name;
+      if (name !== old) {
+        delete DB.users[old]; a.user.name = name; DB.users[name] = a.user;
+        for (const s of DB.sessions) if (s.user === old) s.user = name;
+        for (const ch of DB.channels) { if (ch.admin === old) ch.admin = name; ch.subs = (ch.subs || []).map(x => x === old ? name : x); }
+        for (const list of Object.values(DB.channelMsgs || {})) for (const m of list) if (m.from === old) m.from = name;
+        for (const st of pruneStories()) if (st.from === old) st.from = name;
+        for (const rep2 of (DB.reports || [])) { if (rep2.from === old) rep2.from = name; if (rep2.user === old) rep2.user = name; }
+        known.delete(old); known.add(name);
+      }
+      a.user.usernameChosen = true; saveDBNow();
+      return sendJSON(r, 200, { ok: true, user: publicUser(a.user) });
+    }
+    if (u.pathname === '/api/profile' && q.method === 'POST') {
+      const body = await readBody(q, 400000); const a = authOf(q, body);
+      if (!a) return sendJSON(r, 401, { error: 'Sign in first.' });
+      if (body.display !== undefined) a.user.display = String(body.display || a.user.name).slice(0, 40) || a.user.name;
+      if (body.bio !== undefined) a.user.bio = String(body.bio || '').slice(0, 160);
+      if (body.photo !== undefined) {
+        const ph = body.photo ? String(body.photo) : null;
+        if (ph && (!/^data:image\/(png|jpeg|webp);base64,/.test(ph) || ph.length > 300000)) return sendJSON(r, 400, { error: 'Profile photo is too large.' });
+        a.user.photo = ph;
+      }
+      saveDBNow();
+      return sendJSON(r, 200, { ok: true, user: publicUser(a.user) });
+    }
+    if (u.pathname === '/api/account/export' && q.method === 'GET') {
+      const a = authOf(q, { token: u.searchParams.get('token') });
+      if (!a) return sendJSON(r, 401, { error: 'Sign in first.' });
+      const me = a.user.name;
+      return sendJSON(r, 200, { ok: true, exportedAt: new Date().toISOString(), user: publicUser(a.user),
+        sessions: DB.sessions.filter(x => x.user === me).map(x => ({ created: x.created, lastSeen: x.lastSeen, ua: x.ua })),
+        channels: DB.channels.filter(c => c.admin === me || (c.subs || []).includes(me)).map(c => channelPublic(c, me)),
+        stories: pruneStories().filter(x => x.from === me).map(x => publicStory(x, me)) });
+    }
+    if (u.pathname === '/api/stories' && q.method === 'GET') {
+      const a = authOf(q, { token: u.searchParams.get('token') });
+      const me = a ? a.user.name : cleanName(u.searchParams.get('name'));
+      return sendJSON(r, 200, { ok: true, stories: pruneStories().slice(-100).map(x => publicStory(x, me)) });
     }
     // --- broadcast channels ---
     if (u.pathname === '/api/channels' && q.method === 'GET') {
@@ -244,9 +341,9 @@ const server = http.createServer(async (q, r) => {
         const t = await (await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ code: u.searchParams.get('code'), client_id: googleClientId(), client_secret: E.GOOGLE_CLIENT_SECRET, redirect_uri: base() + '/auth/cb', grant_type: 'authorization_code' }) })).json();
         const info = await (await fetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { authorization: 'Bearer ' + t.access_token } })).json();
         if (!info.email) throw new Error('no email');
-        linkGoogleUser(info);
-        const name = info.email.split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 30);
-        const dest = 'chatly://auth?' + new URLSearchParams({ name, display: info.name || name, token: sign(name) });
+        const gu = linkGoogleUser(info);
+        const name = gu.name;
+        const dest = 'chatly://auth?' + new URLSearchParams({ name, display: gu.display || name, token: sign(name), needsUsername: gu.usernameChosen ? '0' : '1' });
         r.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return r.end('<meta name=viewport content="width=device-width"><body style="font-family:sans-serif;text-align:center;padding:40px;background:#0b141a;color:#fff"><h2>Signed in ✅</h2><p>Opening Chatly…</p><a style="color:#25d366" href="' + dest + '">Tap here if the app does not open</a><script>location.href=' + JSON.stringify(dest) + '</script>');
       } catch (e) { r.writeHead(500); return r.end('Sign-in failed'); }
@@ -267,7 +364,7 @@ const blocks = new Map(); // blocker -> Set(blocked names), memory only (clients
 const isBlockedBy = (blocker, name) => !!(blocks.get(blocker) && blocks.get(blocker).has(name));
 function peopleListFor(me) {
   const out = new Map();
-  for (const u of Object.values(DB.users)) out.set(u.name, { name: u.name, display: u.display || u.name, online: online(u.name) });
+  for (const u of Object.values(DB.users)) if (!u.googleEmail || u.usernameChosen) out.set(u.name, { name: u.name, display: u.display || u.name, photo: u.photo || null, bio: u.bio || '', online: online(u.name) });
   for (const n of known) if (!out.has(n)) out.set(n, { name: n, display: n, online: online(n) });
   return [...out.values()].filter(p => p.name !== me).sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name)).slice(0, 100);
 }
@@ -327,6 +424,26 @@ wss.on('connection', ws => {
       const room = String(m.room || '').slice(0, 60);
       const set = rooms.get(room);
       if (set) { set.delete(ws); broadcastMembers(room); }
+      return;
+    }
+    if (m.t === 'stories') { ws.send(JSON.stringify({ t: 'stories', stories: pruneStories().slice(-100).map(x => publicStory(x, ws.user)) })); return; }
+    if (m.t === 'story-post') {
+      const text = String(m.text || '').slice(0, 280);
+      const image = m.image ? String(m.image) : null;
+      if (!text.trim() && !image) { ws.send(JSON.stringify({ t: 'story-error', error: 'Write something or add a photo.' })); return; }
+      if (image && (!/^data:image\/(png|jpeg|webp);base64,/.test(image) || image.length > 900000)) { ws.send(JSON.stringify({ t: 'story-error', error: 'Story photo is too large.' })); return; }
+      const author = DB.users[ws.user];
+      if (author && author.googleEmail && !author.usernameChosen) { ws.send(JSON.stringify({ t: 'story-error', error: 'Choose your username first.' })); return; }
+      const story = { id: rid(), from: ws.user, display: author ? (author.display || ws.user) : ws.user, photo: author ? (author.photo || null) : null, text, image, ts: Date.now(), seenBy: [ws.user] };
+      DB.stories = pruneStories(); DB.stories.push(story); if (DB.stories.length > 300) DB.stories = DB.stories.slice(-300); saveDB();
+      const payload = JSON.stringify({ t: 'story', story: publicStory(story, null) });
+      for (const c of wss.clients) if (c.readyState === 1 && c.user) c.send(payload);
+      ws.send(JSON.stringify({ t: 'story-ok', story: publicStory(story, ws.user) }));
+      return;
+    }
+    if (m.t === 'story-seen') {
+      const story = pruneStories().find(x => x.id === String(m.id || ''));
+      if (story) { story.seenBy = story.seenBy || []; if (!story.seenBy.includes(ws.user)) { story.seenBy.push(ws.user); saveDB(); } }
       return;
     }
     if (m.t === 'invite') {
