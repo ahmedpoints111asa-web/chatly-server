@@ -205,6 +205,7 @@ svg.ic{width:1.3em;height:1.3em;fill:none;stroke:currentColor;stroke-width:1.9;s
 .card .err{color:var(--danger);font-size:13.5px;min-height:20px;margin-top:8px}
 .feat{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:22px}.feat span{font-size:12.5px;color:var(--sub);background:var(--panel2);border:1px solid var(--line);padding:6px 12px;border-radius:99px;display:inline-flex;gap:6px;align-items:center;font-weight:550}
 .feat svg{width:14px;height:14px;color:var(--acc2)}
+.privacy-link{display:block;text-align:center;margin-top:16px;font-size:13px;color:var(--sub);text-decoration:none}.privacy-link:hover{color:var(--acc2);text-decoration:underline}
 .lang{position:absolute;top:18px;inset-inline-end:18px;z-index:2}
 /* welcome pane */
 .welcome{flex:1;display:grid;place-items:center;text-align:center;color:var(--sub);padding:30px;position:relative;background:radial-gradient(circle at 50% 40%,color-mix(in srgb,var(--acc) 14%,transparent),transparent 60%)}
@@ -1167,7 +1168,8 @@ function renderSetup(err) {
       h('p', { class: 'name-hint' }, lang === 'ar' ? 'اسمك هو هويتك هنا: صحابك هيكلموك بيه أو بلينك الدعوة بتاعك. اختار اسم سهل وافتكره.' : 'Your name is your identity here: friends reach you by it or by your invite link. Pick one that is easy to remember.'),
       h('details', { class: 'acct-wrap' }, h('summary', null, lang === 'ar' ? 'عندك حساب؟ سجّل دخول أو اعمل حساب' : 'Have an account? Log in or create one'),
         h('div', { class: 'acct' }, an, ap, h('div', { style: { display: 'flex', gap: '8px' } }, h('button', { class: 'btn', style: { flex: 1 }, onclick: () => doAuth('/api/auth/login') }, T('accountLogin')), h('button', { class: 'btn sec', style: { flex: 1 }, onclick: () => doAuth('/api/auth/signup') }, T('accountSignup'))), aerr)),
-      h('div', { class: 'feat' }, [['chat', lang === 'ar' ? 'شات' : 'Chat'], ['sticker', lang === 'ar' ? 'استيكرات بصوت' : 'Stickers + sound'], ['mic', lang === 'ar' ? 'صوت' : 'Voice'], ['phone', lang === 'ar' ? 'مكالمات' : 'Calls'], ['sparkle', 'AI'], ['globe', lang === 'ar' ? 'أي جهاز' : 'Any device']].map(x => h('span', { html: ic(x[0]) + esc(x[1]) }))))));
+      h('div', { class: 'feat' }, [['chat', lang === 'ar' ? 'شات' : 'Chat'], ['sticker', lang === 'ar' ? 'استيكرات بصوت' : 'Stickers + sound'], ['mic', lang === 'ar' ? 'صوت' : 'Voice'], ['phone', lang === 'ar' ? 'مكالمات' : 'Calls'], ['sparkle', 'AI'], ['globe', lang === 'ar' ? 'أي جهاز' : 'Any device']].map(x => h('span', { html: ic(x[0]) + esc(x[1]) }))),
+      h('a', { class: 'privacy-link', href: '/privacy' }, lang === 'ar' ? 'سياسة الخصوصية · Privacy Policy' : 'Privacy Policy · سياسة الخصوصية'))));
   renderGoogleSection();
   setTimeout(() => inp.focus(), 50);
 }

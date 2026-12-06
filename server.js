@@ -153,6 +153,95 @@ const server = http.createServer(async (q, r) => {
   const u = new URL(q.url, 'http://x');
   if (q.method === 'OPTIONS' && u.pathname.startsWith('/api/')) { r.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization' }); return r.end(); }
   try {
+    // --- Public privacy policy (required for publishing Google sign-in) ---
+    if (u.pathname === '/privacy' && q.method === 'GET') {
+      r.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+      return r.end(`<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>سياسة الخصوصية — Chatly | Privacy Policy</title>
+<meta name="description" content="Chatly privacy policy / سياسة خصوصية شاتلي">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0d17;color:#eef1ff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Arabic",Arial,sans-serif;line-height:1.75}
+  .wrap{max-width:820px;margin:0 auto;padding:28px 18px 56px}
+  .brand{display:flex;align-items:center;gap:12px;margin-bottom:8px}
+  .logo{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,#2f5bff,#27c4ee);display:grid;place-items:center;font-size:24px}
+  h1{font-size:30px;margin:10px 0 4px;letter-spacing:-.02em}
+  h1 b{background:linear-gradient(90deg,#5b8cff,#27c4ee);-webkit-background-clip:text;background-clip:text;color:transparent}
+  h2{font-size:19px;margin:28px 0 6px;color:#9fd8ff}
+  p,li{color:#c9d2f2;font-size:16px}
+  ul{padding-inline-start:22px;margin:6px 0}
+  .date{color:#8b96bd;font-size:14px;margin:0 0 18px}
+  .card{background:#12162b;border:1px solid #232a4d;border-radius:20px;padding:22px 22px 8px;margin-top:18px}
+  a{color:#5ee1ff}
+  .en{direction:ltr;text-align:left}
+  .back{display:inline-block;margin-top:26px;color:#5ee1ff;text-decoration:none;font-weight:600}
+  hr{border:0;border-top:1px solid #232a4d;margin:34px 0}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <div class="brand"><div class="logo">💬</div><strong>Chatly</strong></div>
+  <h1>سياسة الخصوصية — <b>Chatly</b></h1>
+  <p class="date">تاريخ السياسة: 6 ديسمبر 2026 · الموقع: https://chatly-server-wmkz.onrender.com</p>
+
+  <section class="card">
+    <h2>إحنا بنجمع إيه؟</h2>
+    <ul>
+      <li><strong>بيانات الحساب:</strong> اسم المستخدم، الاسم الظاهر، وصورة البروفايل والوصف اللي بتختار تضيفهم.</li>
+      <li><strong>تسجيل الدخول بجوجل:</strong> لو دخلت بجوجل، بنستلم من جوجل بريدك الإلكتروني واسمك وصورة بروفايلك، ضمن الصلاحيات <span dir="ltr">openid</span> و<span dir="ltr">email</span> و<span dir="ltr">profile</span> بس، عشان نعمل حسابك ونسجّل دخولك. مش بنطلب الوصول لبريدك أو ملفاتك أو أي بيانات تانية من حساب جوجل.</li>
+      <li><strong>المحتوى اللي بتبعته:</strong> الرسائل والصور والملفات والاستيكرات والرسائل الصوتية والستوريز وطلبات الصداقة، والموقع الجغرافي بس لو اخترت تبعته بنفسك.</li>
+      <li><strong>بيانات تقنية:</strong> بيانات لازمة لتشغيل الخدمة، زي حالة الاتصال والجلسات وإعدادات التطبيق.</li>
+    </ul>
+
+    <h2>بنستخدم البيانات دي في إيه؟</h2>
+    <p>عشان نشغّل شاتلي: تسجيل الدخول، توصيل الرسائل والمكالمات، عرض البروفايل والأصدقاء والستوريز، وحماية الحسابات من إساءة الاستخدام. إحنا <strong>مش بنبيع بياناتك الشخصية</strong>.</p>
+
+    <h2>البيانات بتتخزن فين؟</h2>
+    <p>بيانات الحساب والمحتوى اللازم لتشغيل الخدمة بتتخزن على سيرفر شاتلي المستضاف على Render. وكمان التطبيق بيستخدم التخزين المحلي في متصفحك (<span dir="ltr">local storage</span> و<span dir="ltr">IndexedDB</span>) لحفظ تسجيل الدخول والتفضيلات وبعض المحادثات والوسائط على جهازك، وملفات تعريف ارتباط أو تخزين مشابه لو احتاجها تسجيل الدخول.</p>
+
+    <h2>تحكمك في بياناتك</h2>
+    <p>تقدر تحذف محادثاتك من التطبيق، وتحظر أي مستخدم، وتبلّغ عن أي محتوى أو حساب. ولو عايز تسأل عن خصوصيتك أو تطلب حذف حسابك وبياناتك، ابعتلنا على <a href="mailto:ahmedpoints111asa@gmail.com">ahmedpoints111asa@gmail.com</a>.</p>
+
+    <h2>تحديثات السياسة</h2>
+    <p>لو غيّرنا السياسة دي هنحدّث الصفحة دي ونغيّر تاريخها اللي فوق.</p>
+  </section>
+
+  <hr>
+
+  <section class="card en" lang="en">
+    <h1>Privacy Policy — <b>Chatly</b></h1>
+    <p class="date">Policy date: 6 December 2026 · Website: https://chatly-server-wmkz.onrender.com</p>
+
+    <h2>What we collect</h2>
+    <ul>
+      <li><strong>Account information:</strong> your username, display name, and any profile photo or bio you choose to add.</li>
+      <li><strong>Google sign-in:</strong> if you sign in with Google, we receive your email address, name, and profile photo from Google under the <em>openid</em>, <em>email</em>, and <em>profile</em> scopes only, to create your account and sign you in. We do not request access to your Gmail, Drive files, or other Google account data.</li>
+      <li><strong>Content you send:</strong> messages, photos, files, stickers, voice messages, stories, and friend requests — and your location only if you choose to send it.</li>
+      <li><strong>Technical data:</strong> data needed to run the service, such as connection status, sessions, and app settings.</li>
+    </ul>
+
+    <h2>How we use it</h2>
+    <p>To operate Chatly: signing you in, delivering messages and calls, showing profiles, friends and stories, and protecting accounts from abuse. We <strong>do not sell your personal data</strong>.</p>
+
+    <h2>Where data is stored</h2>
+    <p>Account data and content needed to run the service are stored on the Chatly server hosted on Render. The app also uses local storage and IndexedDB in your browser to keep sign-in state, preferences, and some chats and media on your device, and cookies or similar storage where sign-in requires it.</p>
+
+    <h2>Your control</h2>
+    <p>You can delete your chats in the app, block any user, and report content or accounts. For privacy questions or to request deletion of your account and data, contact <a href="mailto:ahmedpoints111asa@gmail.com">ahmedpoints111asa@gmail.com</a>.</p>
+
+    <h2>Policy updates</h2>
+    <p>If we change this policy, we will update this page and the date above.</p>
+  </section>
+
+  <a class="back" href="/">← الرجوع لشاتلي · Back to Chatly</a>
+</main>
+</body>
+</html>`);
+    }
     // --- PWA: manifest, service worker and icon (served here so deploy stays 2 files) ---
     if (u.pathname === '/manifest.webmanifest') {
       const manifest = { name: 'Chatly', short_name: 'Chatly', description: 'Chat with anyone, on any device.', start_url: '/', scope: '/', display: 'standalone', background_color: '#0b0d17', theme_color: '#0b0d17', icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }] };
