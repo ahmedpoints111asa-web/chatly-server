@@ -368,9 +368,9 @@ const T = k => (L[lang] && L[lang][k]) || L.en[k] || k;
 /* ---------- storage ---------- */
 let S = { me: null, key: '', chats: {}, saved: [], recent: [], blocked: [], botDeleted: false, set: { theme: 'dark', accent: 0, sound: true, notif: false, wall: 'a:0', onboarded: false } };
 try { const x = JSON.parse(localStorage.getItem('chatly.v1') || 'null'); if (x) { S = Object.assign(S, x); S.set = Object.assign({ theme: 'dark', accent: 0, sound: true, notif: false, wall: 'a:0', onboarded: false }, x.set); if (!Array.isArray(S.blocked)) S.blocked = []; } } catch (e) { }
-let saveT = 0;
+let saveT = 0, noSave = false;
 function save() { clearTimeout(saveT); saveT = setTimeout(saveNow, 300); }
-function saveNow() { try { localStorage.setItem('chatly.v1', JSON.stringify(S)); } catch (e) { for (const c of Object.values(S.chats)) c.msgs = c.msgs.slice(-150); try { localStorage.setItem('chatly.v1', JSON.stringify(S)); } catch (e2) { } } }
+function saveNow() { if (noSave) return; try { localStorage.setItem('chatly.v1', JSON.stringify(S)); } catch (e) { for (const c of Object.values(S.chats)) c.msgs = c.msgs.slice(-150); try { localStorage.setItem('chatly.v1', JSON.stringify(S)); } catch (e2) { } } }
 addEventListener('beforeunload', saveNow);
 const idb = (() => {
   let p; const open = () => p || (p = new Promise((res, rej) => { const r = indexedDB.open('chatly-media', 1); r.onupgradeneeded = () => r.result.createObjectStore('m'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }));
@@ -1387,7 +1387,7 @@ function openSettings() {
       h('label', null, T('sessions')), h('div', { id: 'sessList', style: { fontSize: '13px', color: 'var(--sub)' } }, T('loading')),
       h('div', { class: 'acts', style: { justifyContent: 'flex-start', flexWrap: 'wrap' } }, h('button', { class: 'btn sec', onclick: () => { const u = location.origin + location.pathname + '?chat=' + encodeURIComponent(S.me); navigator.clipboard && navigator.clipboard.writeText(u); toast(T('invLink')); }, html: ic('link') + ' ' + esc(T('invite')) }),
         deferredInstall ? h('button', { class: 'btn sec', onclick: () => { deferredInstall.prompt(); } }, T('install')) : null,
-        h('button', { class: 'btn danger', onclick: () => { if (confirm(T('logout') + '?')) { ws && (ws.onclose = null, ws.close()); localStorage.removeItem('chatly.v1'); location.reload(); } } }, T('logout')))); loadSessions();
+        h('button', { class: 'btn danger', onclick: () => confirmModal(T('logout') + '؟', lang === 'ar' ? 'هتخرج من حسابك على الجهاز ده، وهتحتاج تدخل تاني عشان تكمل.' : 'You will be signed out on this device and will need to sign in again to continue.', T('logout'), async () => { noSave = true; clearTimeout(saveT); try { if (S.token) await api('/api/auth/logout', { token: S.token }); } catch (e) { } ws && (ws.onclose = null, ws.close()); localStorage.removeItem('chatly.v1'); localStorage.removeItem('chatly.pendingChat'); localStorage.removeItem('chatly.pendingRoom'); location.reload(); }) }, T('logout')))); loadSessions();
   };
   draw(); const v = modal(T('settings'), body);
 }
