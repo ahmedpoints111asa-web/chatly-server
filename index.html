@@ -663,6 +663,11 @@ const friendStateOf = name => {
 const isFriend = name => friendStateOf(name) === 'friends';
 const requestFriends = () => tx({ t: 'friends' });
 let profileVeil = null, profileName = null;
+let newChatVeil = null, newChatDraw = null;
+function refreshNewChat() {
+  if (!newChatVeil || !document.body.contains(newChatVeil) || !newChatDraw) { newChatVeil = null; newChatDraw = null; return; }
+  newChatDraw();
+}
 function refreshProfile() {
   if (!profileVeil || !document.body.contains(profileVeil) || !profileName) { profileVeil = null; return; }
   const n = profileName; profileVeil = null; profileName = null;
@@ -670,7 +675,7 @@ function refreshProfile() {
 }
 function refreshFriendUI() {
   ui.list(); if (cur) ui.chat();
-  refreshAlerts(); refreshProfile();
+  refreshAlerts(); refreshProfile(); refreshNewChat();
 }
 function friendAction(action, name) {
   name = cleanName(name); if (!name || name === S.me) return;
@@ -707,7 +712,7 @@ function friendBtn(name, closeFirst) {
   const st = friendStateOf(name);
   const wrap = fn => ev => { ev.stopPropagation(); if (closeFirst) document.querySelectorAll('.veil').forEach(x => x.remove()); fn(); };
   if (st === 'friends') return h('button', { class: 'fbtn', onclick: wrap(() => openDm(name)) }, T('chat'));
-  if (st === 'pending_sent') return h('button', { class: 'fbtn ghost', onclick: wrap(() => friendAction('cancel', name)) }, T('cancelReq'));
+  if (st === 'pending_sent') return h('button', { class: 'fbtn ghost', onclick: wrap(() => friendAction('cancel', name)) }, '\u2713 ' + T('reqPending'));
   if (st === 'pending_received') return h('span', { style: { display: 'flex', gap: '6px' } },
     h('button', { class: 'fbtn', onclick: wrap(() => friendAction('accept', name)) }, T('accept')),
     h('button', { class: 'fbtn ghost', onclick: wrap(() => friendAction('reject', name)) }, T('reject')));
@@ -1900,6 +1905,7 @@ function openNew() {
   inp.addEventListener('input', queueSearch);
   const v = modal(T('newChat'), h('div', null, seg, h('label', null, ' '), inp, peopleBox,
     h('div', { class: 'acts' }, h('button', { class: 'btn sec', onclick: () => v.remove() }, T('cancel')), h('button', { class: 'btn', onclick: go }, T('open')))), true);
+  newChatVeil = v; newChatDraw = drawPeople;
   requestPeople(); requestFriends(); setTimeout(() => { drawPeople(); inp.focus(); }, 350);
 }
 function openSettings() {
