@@ -18,3 +18,8 @@ services:
         sync: false
       - key: CHATLY_DATA_DIR
         sync: false
+      # FREE persistent storage (recommended): set MONGODB_URI to a free
+      # MongoDB Atlas M0 connection string and the DB survives restarts.
+      # Leave it unset to keep using db.json (resets on free Render restarts).
+      - key: MONGODB_URI
+        sync: false

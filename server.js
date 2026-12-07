@@ -1,15 +1,26 @@
 // Chatly server: message relay + call signaling + Google sign-in + accounts + broadcast channels.
 // Run: npm install && npm start      (PORT is respected)
-// Env (all optional):
+// Env:
+//   SESSION_SECRET    REQUIRED in production (NODE_ENV=production): the server
+//                     refuses to start without it. Render generates one
+//                     automatically (see render.yaml). Never deploy with the
+//                     old built-in default secret.
 //   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   enable "Continue with Google" (OAuth code flow + GIS ID tokens)
-//   SESSION_SECRET    secret used to sign legacy tokens (defaults to GOOGLE_CLIENT_SECRET or a dev value)
-//   PUBLIC_URL        e.g. https://chatly.onrender.com (needed for Google OAuth redirect)
+//   PUBLIC_URL        e.g. https://chatly.onrender.com (needed for Google OAuth redirect;
+//                     also the only cross-origin origin allowed by CORS)
 //   REQUIRE_GOOGLE=1  only allow verified Google users
 //   TURN_URL, TURN_USER, TURN_PASS   your own TURN server for calls across strict networks
+//   MONGODB_URI       OPTIONAL free persistent storage: a MongoDB Atlas M0 (free tier,
+//                     512 MB, no card) connection string. When set, the DB is stored
+//                     as one document in the "chatly" collection instead of db.json,
+//                     so accounts/friends/stories survive Render restarts. When unset
+//                     (or MongoDB is unreachable) the server falls back to db.json.
 // Data: accounts, sessions, channels and stories are stored in $CHATLY_DATA_DIR/db.json
 //       (default ./data/db.json). On free Render hosting the disk is ephemeral, so data
-//       resets on restart/redeploy unless CHATLY_DATA_DIR points at a persistent disk
-//       (e.g. a Render Disk mounted at /data) or this store is replaced by an external DB.
+//       resets on restart/redeploy unless MONGODB_URI is set (free, recommended) or
+//       CHATLY_DATA_DIR points at a persistent disk (paid Render Disk) or an external DB.
+//       NOTE: DM message history is NOT stored server-side by design — it lives in
+//       each device's localStorage/IndexedDB only. That is out of scope for this fix.
 const { WebSocketServer } = require('ws');
 const http = require('http');
 const crypto = require('crypto');
@@ -18,26 +29,67 @@ const path = require('path');
 const { URL } = require('url');
 const E = process.env;
 
-/* ---------------- persistent store (JSON file) ---------------- */
+/* ---------------- persistent store ----------------
+   Default: ./data/db.json (local JSON file).
+   FREE PERSISTENT OPTION (recommended on the Render free plan, where the
+   disk is ephemeral and db.json resets on every restart/redeploy): set
+   MONGODB_URI to a free MongoDB Atlas M0 connection string (512 MB free,
+   no card needed — setup steps in README.md). The whole DB stays in
+   memory exactly as before and is persisted as ONE document in the
+   "chatly" collection (doc _id "main"). If MONGODB_URI is unset or
+   MongoDB is unreachable, the server falls back to db.json automatically
+   — nothing breaks. No other code changes are needed: saveDB/saveDBNow
+   keep working the same way in both modes. */
 const DATA_DIR = process.env.CHATLY_DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
-let DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [], stories: [], friendships: [], friendRequests: [], blockedBy: {} };
-try { const raw = fs.readFileSync(DB_PATH, 'utf8'); const p = JSON.parse(raw); if (p && typeof p === 'object') DB = Object.assign(DB, p); } catch (e) { /* first run */ }
+const DEFAULT_DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [], stories: [], friendships: [], friendRequests: [], blockedBy: {}, guestClaims: {}, missedCalls: {} };
+let DB = JSON.parse(JSON.stringify(DEFAULT_DB));
+let mongoClient = null, mongoColl = null;
+function loadFileStore() { try { const raw = fs.readFileSync(DB_PATH, 'utf8'); const p = JSON.parse(raw); if (p && typeof p === 'object') DB = Object.assign(DB, p); } catch (e) { /* first run */ } }
+async function loadStore() {
+  if (E.MONGODB_URI) {
+    try {
+      const { MongoClient } = require('mongodb');
+      mongoClient = new MongoClient(E.MONGODB_URI, { serverSelectionTimeoutMS: 8000 });
+      await mongoClient.connect();
+      mongoColl = mongoClient.db().collection('chatly');
+      const doc = await mongoColl.findOne({ _id: 'main' });
+      if (doc && doc.data && typeof doc.data === 'object') DB = Object.assign(DB, doc.data);
+      console.log('Chatly store: MongoDB Atlas (persistent, free M0)');
+      return;
+    } catch (e) { console.warn('Chatly store: MongoDB unavailable (' + e.message + ') — falling back to db.json'); mongoClient = null; mongoColl = null; }
+  }
+  loadFileStore();
+  console.log('Chatly store: db.json' + (E.MONGODB_URI ? ' (MongoDB fallback)' : ' (ephemeral on free Render — set MONGODB_URI for free persistent storage, see README.md)'));
+}
+function persistFile() { try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = DB_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(DB)); fs.renameSync(tmp, DB_PATH); } catch (e) { console.error('db save failed', e.message); } }
+function persistFileNow() { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(DB_PATH, JSON.stringify(DB)); } catch (e) { console.error('db save failed', e.message); } }
+function persistMongo() { if (!mongoColl) return; mongoColl.updateOne({ _id: 'main' }, { $set: { data: DB, updated: new Date() } }, { upsert: true }).catch(e => console.error('mongo save failed', e.message)); }
 let saveT = null;
-function saveDB() { clearTimeout(saveT); saveT = setTimeout(() => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = DB_PATH + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(DB)); fs.renameSync(tmp, DB_PATH); } catch (e) { console.error('db save failed', e.message); } }, 200); }
-function saveDBNow() { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(DB_PATH, JSON.stringify(DB)); } catch (e) { console.error('db save failed', e.message); } }
+function saveDB() { clearTimeout(saveT); saveT = setTimeout(() => { if (mongoColl) persistMongo(); else persistFile(); }, 200); }
+function saveDBNow() { if (mongoColl) persistMongo(); else persistFileNow(); }
 
-const SECRET = E.SESSION_SECRET || E.GOOGLE_CLIENT_SECRET || 'chatly-dev-secret';
-const sign = n => crypto.createHmac('sha256', SECRET).update(n).digest('hex').slice(0, 32);
+/* Session signing secret. In production SESSION_SECRET is REQUIRED — the
+   server refuses to start without it, because the old built-in default
+   ('chatly-dev-secret') is public in the repo and the old legacy
+   sign(name) token path (removed below) let anyone forge a login token
+   for any user. In dev (NODE_ENV != 'production') a fallback is allowed,
+   loudly. Render generates SESSION_SECRET automatically (render.yaml). */
+const IS_PROD = E.NODE_ENV === 'production';
+let SECRET;
+if (E.SESSION_SECRET) SECRET = E.SESSION_SECRET;
+else if (IS_PROD) { console.error('FATAL: SESSION_SECRET environment variable is required in production. Set it on Render (render.yaml generates one automatically) and redeploy.'); process.exit(1); }
+else { SECRET = E.GOOGLE_CLIENT_SECRET || 'chatly-dev-secret'; console.warn('WARNING: running without SESSION_SECRET — using a dev fallback secret. Never deploy like this: anyone could forge login tokens.'); }
 const sha = x => crypto.createHash('sha256').update(String(x)).digest('hex');
 const base = () => (E.PUBLIC_URL || '').replace(/\/$/, '');
-const googleClientId = () => E.GOOGLE_CLIENT_ID || DB.config.googleClientId || null;
+const googleClientId = () => E.GOOGLE_CLIENT_ID || null; // env only — never from the API (see /api/config/google below)
 const rid = () => crypto.randomBytes(12).toString('hex');
 const cleanName = s => String(s || '').toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 30);
 function hashPass(pw, salt) { return crypto.scryptSync(String(pw), salt, 64).toString('hex'); }
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // sessions expire after 30 days
 function newSession(user, ua) {
   const token = crypto.randomBytes(24).toString('hex');
-  const s = { id: rid(), user, hash: sha(token), created: Date.now(), lastSeen: Date.now(), ua: String(ua || '').slice(0, 120) };
+  const s = { id: rid(), user, hash: sha(token), created: Date.now(), lastSeen: Date.now(), expires: Date.now() + SESSION_TTL_MS, ua: String(ua || '').slice(0, 120) };
   DB.sessions.push(s); saveDB();
   return { session: s, token };
 }
@@ -46,10 +98,14 @@ function findSession(token) {
   const h = sha(token);
   const s = DB.sessions.find(x => x.hash === h);
   if (!s) return null;
+  if (!s.expires) s.expires = (s.lastSeen || s.created || Date.now()) + SESSION_TTL_MS; // sessions created before expiry existed
+  if (s.expires < Date.now()) { DB.sessions = DB.sessions.filter(x => x !== s); saveDB(); return null; }
   if (!DB.users[s.user]) return null;
   s.lastSeen = Date.now(); saveDB();
   return s;
 }
+// Periodic cleanup of expired sessions (a stolen token stops working after 30 days at most).
+setInterval(() => { const n = DB.sessions.length; DB.sessions = DB.sessions.filter(x => !x.expires || x.expires > Date.now()); if (DB.sessions.length !== n) saveDB(); }, 60 * 60 * 1000);
 function publicUser(u) { return { name: u.name, display: u.display || u.name, photo: u.photo || null, bio: u.bio || '', email: u.email || null, google: !!u.googleEmail, usernameChosen: !!u.usernameChosen, needsUsername: !!u.googleEmail && !u.usernameChosen }; }
 const RESERVED_NAMES = new Set(['bot', 'chatly', 'admin', 'system', 'support']);
 function usernameError(name, exceptName) {
@@ -91,10 +147,22 @@ function friendsPayload(me) {
   return { t: 'friends', friends, incoming, outgoing };
 }
 function sendToUser(user, obj) { const payload = JSON.stringify(obj); for (const c of wss.clients) if (c.user === user && c.readyState === 1) c.send(payload); }
+// Deliver missed calls recorded while the user was offline (stored in DB).
+function deliverMissed(ws) {
+  const mc = (DB.missedCalls && DB.missedCalls[ws.user]) || [];
+  if (!mc.length) return;
+  delete DB.missedCalls[ws.user]; saveDB();
+  ws.send(JSON.stringify({ t: 'missed', calls: mc }));
+}
 function syncFriends(a, b, event) {
   for (const u of [a, b]) if (u) sendToUser(u, Object.assign(friendsPayload(u), { event: event || 'sync', peer: u === a ? b : a }));
 }
-function sendJSON(r, code, obj) { const b = JSON.stringify(obj); r.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache', 'access-control-allow-origin': '*' }); r.end(b); }
+/* CORS: same-origin by default. If PUBLIC_URL is set (your own domain),
+   cross-origin calls from exactly that origin are allowed. Never '*':
+   with '*' any website could call the Chatly API in a visitor's browser. */
+const CORS_ORIGIN = (E.PUBLIC_URL || '').replace(/\/$/, '') || null;
+function corsHeaders() { return CORS_ORIGIN ? { 'access-control-allow-origin': CORS_ORIGIN, 'vary': 'Origin' } : {}; }
+function sendJSON(r, code, obj) { const b = JSON.stringify(obj); r.writeHead(code, Object.assign({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' }, corsHeaders())); r.end(b); }
 function readBody(q, max = 65536) {
   return new Promise((res, rej) => {
     let b = ''; q.on('data', c => { b += c; if (b.length > max) { q.destroy(); rej(new Error('too large')); } });
@@ -102,6 +170,16 @@ function readBody(q, max = 65536) {
     q.on('error', rej);
   });
 }
+/* ---------------- simple in-memory rate limiting (free, no deps) ---------------- */
+const rlStore = new Map(); // key -> { n, reset }
+function rateLimit(key, max, windowMs) {
+  const now = Date.now(); let e = rlStore.get(key);
+  if (!e || now > e.reset) { e = { n: 0, reset: now + windowMs }; rlStore.set(key, e); }
+  e.n += 1;
+  return e.n <= max;
+}
+setInterval(() => { const now = Date.now(); for (const [k, e] of rlStore) if (now > e.reset) rlStore.delete(k); }, 60000);
+const clientIp = q => (q.socket && q.socket.remoteAddress) || 'unknown';
 function authOf(q, body) {
   const h = q.headers.authorization || '';
   const tok = (body && body.token) || (h.startsWith('Bearer ') ? h.slice(7) : null) || null;
@@ -151,7 +229,7 @@ function broadcastToRoom(room, obj) { for (const c of wss.clients) if (c.readySt
 /* ---------------- HTTP server ---------------- */
 const server = http.createServer(async (q, r) => {
   const u = new URL(q.url, 'http://x');
-  if (q.method === 'OPTIONS' && u.pathname.startsWith('/api/')) { r.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization' }); return r.end(); }
+  if (q.method === 'OPTIONS' && u.pathname.startsWith('/api/')) { r.writeHead(204, Object.assign({ 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization' }, corsHeaders())); return r.end(); }
   try {
     // --- Public privacy policy (required for publishing Google sign-in) ---
     if (u.pathname === '/privacy' && q.method === 'GET') {
@@ -264,18 +342,12 @@ const server = http.createServer(async (q, r) => {
     }
     // --- public config ---
     if (u.pathname === '/api/config' && q.method === 'GET') return sendJSON(r, 200, { google: !!googleClientId(), googleClientId: googleClientId(), requireGoogle: E.REQUIRE_GOOGLE === '1', features: { stories: true, pwa: true, googleUsernameChoice: true } });
-    // --- Google Client ID setup (first-time setup is open on your own server; changing it later needs a signed-in session) ---
+    // --- Google Client ID: env vars ONLY. It must never be settable through an
+    // unauthenticated API call — before this fix, any visitor could point
+    // sign-in at their own Google project. Set GOOGLE_CLIENT_ID in the
+    // Render dashboard (or render.yaml) and redeploy. ---
     if (u.pathname === '/api/config/google' && q.method === 'POST') {
-      if (E.GOOGLE_CLIENT_ID) return sendJSON(r, 400, { error: 'Google Client ID is managed by the GOOGLE_CLIENT_ID environment variable.' });
-      const body = await readBody(q);
-      const cid = String(body.clientId || '').trim();
-      if (!/\.apps\.googleusercontent\.com$/.test(cid)) return sendJSON(r, 400, { error: 'That does not look like a Google OAuth Client ID (it should end with .apps.googleusercontent.com).' });
-      if (DB.config.googleClientId && DB.config.googleClientId !== cid) {
-        const a = authOf(q, body);
-        if (!a) return sendJSON(r, 401, { error: 'Sign in first to change the Google Client ID.' });
-      }
-      DB.config.googleClientId = cid; saveDBNow();
-      return sendJSON(r, 200, { ok: true, googleClientId: cid });
+      return sendJSON(r, 400, { error: 'Google Client ID is managed by the GOOGLE_CLIENT_ID environment variable. Set it in the Render dashboard (or render.yaml) and redeploy.' });
     }
     // --- Google sign-in with an ID token (Google Identity Services) ---
     if (u.pathname === '/api/auth/google' && q.method === 'POST') {
@@ -289,6 +361,7 @@ const server = http.createServer(async (q, r) => {
     // --- username/password accounts ---
     if (u.pathname === '/api/auth/signup' && q.method === 'POST') {
       const body = await readBody(q);
+      if (!rateLimit('signup:' + clientIp(q), 5, 60 * 60 * 1000)) return sendJSON(r, 429, { error: 'Too many accounts created from this device. Try again later.' });
       const name = cleanName(body.name);
       const pw = String(body.password || '');
       if (name.length < 2) return sendJSON(r, 400, { error: 'Pick a name with at least 2 characters (letters, numbers, . _ -).' });
@@ -302,6 +375,7 @@ const server = http.createServer(async (q, r) => {
     }
     if (u.pathname === '/api/auth/login' && q.method === 'POST') {
       const body = await readBody(q);
+      if (!rateLimit('login:' + clientIp(q), 5, 60 * 1000)) return sendJSON(r, 429, { error: 'Too many login attempts. Wait a minute and try again.' });
       const name = cleanName(body.name);
       const u2 = DB.users[name];
       if (!u2 || !u2.passHash || hashPass(body.password || '', u2.salt) !== u2.passHash) return sendJSON(r, 401, { error: 'Wrong name or password.' });
@@ -365,6 +439,13 @@ const server = http.createServer(async (q, r) => {
         for (const rep2 of (DB.reports || [])) { if (rep2.from === old) rep2.from = name; if (rep2.user === old) rep2.user = name; }
         for (const f of DB.friendships) { if (f.a === old) f.a = name; if (f.b === old) f.b = name; }
         for (const r2 of DB.friendRequests) { if (r2.from === old) r2.from = name; if (r2.to === old) r2.to = name; }
+        // Pending room/chat invites waiting for delivery (memory): rename from/to/room and the key.
+        for (const [u, list] of pending) { for (const iv of list) { if (iv.from === old) iv.from = name; if (iv.to === old) iv.to = name; if (iv.room) iv.room = iv.room.split(':').map(p => p === old ? name : p).join(':'); } if (u === old) { pending.set(name, list); pending.delete(old); } }
+        // Offline DM queue: keys are recipient names; entries carry from + room.
+        for (const [u, list] of queue) { for (const mm of list) { if (mm.from === old) mm.from = name; if (mm.room) mm.room = mm.room.split(':').map(p => p === old ? name : p).join(':'); } if (u === old) { queue.set(name, list); queue.delete(old); } }
+        // Persisted guest name claim + stored missed calls.
+        if (DB.guestClaims && DB.guestClaims[old]) { DB.guestClaims[name] = DB.guestClaims[old]; delete DB.guestClaims[old]; claims.set(name, claims.get(old)); claims.delete(old); }
+        if (DB.missedCalls && DB.missedCalls[old]) { const mc = DB.missedCalls[old]; for (const x of mc) { if (x.from === old) x.from = name; if (x.room) x.room = x.room.split(':').map(p => p === old ? name : p).join(':'); } DB.missedCalls[name] = mc; delete DB.missedCalls[old]; }
         if (DB.blockedBy[old]) { DB.blockedBy[name] = DB.blockedBy[old]; delete DB.blockedBy[old]; }
         for (const k of Object.keys(DB.blockedBy)) DB.blockedBy[k] = DB.blockedBy[k].map(x => x === old ? name : x);
         known.delete(old); known.add(name);
@@ -470,7 +551,10 @@ const server = http.createServer(async (q, r) => {
         if (!info.email) throw new Error('no email');
         const gu = linkGoogleUser(info);
         const name = gu.name;
-        const dest = 'chatly://auth?' + new URLSearchParams({ name, display: gu.display || name, token: sign(name), needsUsername: gu.usernameChosen ? '0' : '1' });
+        // Real expiring session token (validated by findSession on hello).
+        // The old sign(name) token was forgeable by anyone (public default secret).
+        const { token } = newSession(name, q.headers['user-agent']);
+        const dest = 'chatly://auth?' + new URLSearchParams({ name, display: gu.display || name, token, needsUsername: gu.usernameChosen ? '0' : '1' });
         r.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return r.end('<meta name=viewport content="width=device-width"><body style="font-family:sans-serif;text-align:center;padding:40px;background:#0b141a;color:#fff"><h2>Signed in ✅</h2><p>Opening Chatly…</p><a style="color:#25d366" href="' + dest + '">Tap here if the app does not open</a><script>location.href=' + JSON.stringify(dest) + '</script>');
       } catch (e) { r.writeHead(500); return r.end('Sign-in failed'); }
@@ -480,7 +564,7 @@ const server = http.createServer(async (q, r) => {
   } catch (e) { try { sendJSON(r, 500, { error: 'Server error: ' + e.message }); } catch (e2) { } }
 });
 const wss = new WebSocketServer({ server, maxPayload: 3 * 1024 * 1024 });
-const claims = new Map(); // name -> key hash (memory; resets when the free server restarts)
+const claims = new Map(Object.entries(DB.guestClaims || {})); // guest name -> key hash (persisted in DB, survives restarts)
 const queue = new Map(); // user -> [msg] for offline DM recipients (memory only)
 const online = u => { for (const c of wss.clients) if (c.user === u && c.readyState === 1) return true; return false; };
 const presence = (ws, on) => { for (const [room, set] of rooms) if (set.has(ws)) for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify({ t: 'pres', room, user: ws.user, on })); };
@@ -516,14 +600,21 @@ wss.on('connection', ws => {
     if (m.t === 'hello') {
       const user = String(m.user || '').slice(0, 30).toLowerCase();
       // Session token (account / Google sign-in) takes precedence.
-      if (m.token) { const s = findSession(m.token); if (s && DB.users[s.user]) { ws.user = s.user; ws.sessionId = s.id; ws.verified = true; known.add(ws.user); ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: true })); ws.send(JSON.stringify(friendsPayload(ws.user))); return; } /* invalid token: fall through to legacy name+key */ }
-      const ok = m.token && m.token === sign(user);
-      if (E.REQUIRE_GOOGLE === '1' && !ok) { ws.send(JSON.stringify({ t: 'authfail' })); return ws.close(); }
+      // NOTE: the old legacy token sign(name) was removed — it let anyone
+      // impersonate any user. Only real expiring sessions are accepted now.
+      if (m.token) { const s = findSession(m.token); if (s && DB.users[s.user]) { ws.user = s.user; ws.sessionId = s.id; ws.verified = true; known.add(ws.user); ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: true })); ws.send(JSON.stringify(friendsPayload(ws.user))); deliverMissed(ws); return; } /* invalid token: fall through to guest mode */ }
+      if (E.REQUIRE_GOOGLE === '1') { ws.send(JSON.stringify({ t: 'authfail' })); return ws.close(); }
       if (!user) return ws.close();
-      if (!ok && m.key) { const h = sha(m.key); if (claims.has(user) && claims.get(user) !== h) { ws.send(JSON.stringify({ t: 'nametaken' })); return ws.close(); } claims.set(user, h); }
-      ws.user = user; ws.verified = !!ok; known.add(user);
+      if (m.key) {
+        // Guest name claim, persisted in the DB (db.json or MongoDB) so a
+        // restart cannot let someone else steal this guest's name.
+        const h = sha(m.key); DB.guestClaims = DB.guestClaims || {};
+        if (DB.guestClaims[user] && DB.guestClaims[user] !== h) { ws.send(JSON.stringify({ t: 'nametaken' })); return ws.close(); }
+        if (!DB.guestClaims[user]) { DB.guestClaims[user] = h; claims.set(user, h); saveDB(); }
+      }
+      ws.user = user; ws.verified = false; known.add(user);
       for (const iv of (pending.get(user) || [])) ws.send(JSON.stringify(iv)); pending.delete(user);
-      ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: ws.verified })); ws.send(JSON.stringify(friendsPayload(ws.user))); return;
+      ws.send(JSON.stringify({ t: 'cfg', ice: ice(), google: !!googleClientId(), googleClientId: googleClientId(), verified: ws.verified })); ws.send(JSON.stringify(friendsPayload(ws.user))); deliverMissed(ws); return;
     }
     if (!ws.user) return;
     if (m.t === 'exists') { const n = String(m.name || '').toLowerCase().slice(0, 30); ws.send(JSON.stringify({ t: 'exists', name: n, ok: known.has(n) || online(n) || !!DB.users[n] })); return; }
@@ -560,6 +651,7 @@ wss.on('connection', ws => {
     if (m.t === 'friend-request') {
       const to = cleanName(m.to);
       const fail = error => ws.send(JSON.stringify({ t: 'friend-error', error, peer: to, state: to ? friendState(ws.user, to) : 'none' }));
+      if (!rateLimit('fr:' + ws.user, 10, 60 * 1000)) return fail('rate_limited');
       if (!to || to === ws.user) return fail('self');
       if (RESERVED_NAMES.has(to) || to === 'bot') return fail('reserved');
       if (!userExists(to)) return fail('not_found');
@@ -663,6 +755,14 @@ wss.on('connection', ws => {
         broadcastMembers(room);
         return;
       }
+      if (room.startsWith('dm:')) {
+        // Private DMs: only the two participants, and only if they are
+        // friends. Without this, anyone could join any dm:alice:bob room
+        // and silently read messages and listen to calls.
+        const parts = room.split(':').slice(1);
+        const other = parts.find(n => n !== ws.user);
+        if (!parts.includes(ws.user) || !other || !areFriends(ws.user, other)) { ws.send(JSON.stringify({ t: 'join-denied', room })); return; }
+      }
       if (!rooms.has(room)) rooms.set(room, new Set()); rooms.get(room).add(ws);
       const q = queue.get(ws.user); if (q) { const keep = []; for (const x of q) { if (x.room === room) ws.send(JSON.stringify(x)); else keep.push(x); } keep.length ? queue.set(ws.user, keep) : queue.delete(ws.user); }
       for (const c of rooms.get(room)) if (c !== ws && c.readyState === 1) { ws.send(JSON.stringify({ t: 'pres', room, user: c.user, on: true })); c.send(JSON.stringify({ t: 'pres', room, user: ws.user, on: true })); }
@@ -670,6 +770,7 @@ wss.on('connection', ws => {
       return; }
     const room = String(m.room || '').slice(0, 60); const set = rooms.get(room);
     if (!set || !set.has(ws)) return;
+    if (m.t === 'msg' && !rateLimit('msg:' + ws.user, 30, 60 * 1000)) { ws.send(JSON.stringify({ t: 'rate', what: 'msg' })); return; }
     if (m.t === 'msg') {
       // Broadcast channels are admin-only for posting; subscribers are read-only.
       if (room.startsWith('ch:')) {
@@ -685,7 +786,7 @@ wss.on('connection', ws => {
       }
       m.from = ws.user; m.ts = Date.now(); m.text = String(m.text || '').slice(0, 4000); if (m.data && String(m.data).length > 2800000) return;
       if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user);
-        if (other && isBlockedBy(other, ws.user)) { ws.send(JSON.stringify({ t: 'sent', room, id: m.id })); return; }
+        if (other && isBlockedBy(other, ws.user)) { ws.send(JSON.stringify({ t: 'not-delivered', room, id: m.id })); return; }
         if (other && !areFriends(ws.user, other)) { ws.send(JSON.stringify({ t: 'friend-required', room, peer: other, id: m.id, state: friendState(ws.user, other) })); return; } }
       for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
       if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !online(other)) { const l = queue.get(other) || []; if (l.length < 200) l.push(m); queue.set(other, l); } }
@@ -693,11 +794,24 @@ wss.on('connection', ws => {
     } else if (['typing', 'react', 'dlv', 'del', 'sig', 'read', 'edit'].includes(m.t)) {
       if (room.startsWith('dm:') && ['typing', 'react', 'edit', 'sig'].includes(m.t)) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !areFriends(ws.user, other)) { if (m.t === 'sig') ws.send(JSON.stringify({ t: 'friend-required', room, peer: other, state: friendState(ws.user, other) })); return; } }
       if (room.startsWith('ch:') && ['typing', 'react'].includes(m.t)) { /* subscribers may react/typing in channels */ }
+      if (m.t === 'sig' && m.kind === 'ring' && room.startsWith('dm:')) {
+        // Missed call: the callee is offline, so record it and deliver it
+        // as a "missed call" entry when they next connect.
+        const other = room.split(':').slice(1).find(n => n !== ws.user);
+        if (other && !online(other)) { DB.missedCalls = DB.missedCalls || {}; const arr = DB.missedCalls[other] || []; arr.push({ from: ws.user, room, video: !!m.video, ts: Date.now() }); if (arr.length > 50) arr.splice(0, arr.length - 50); DB.missedCalls[other] = arr; saveDB(); }
+      }
       m.from = ws.user;
-      for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
+      // Targeted signaling (m.to): used for the second room-call accept so
+      // only that caller gets 'busy' instead of the whole room.
+      if (m.t === 'sig' && m.to) { for (const c of set) if (c !== ws && c.readyState === 1 && c.user === m.to) c.send(JSON.stringify(m)); }
+      else for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
     }
   });
   ws.on('close', () => { const joined = [...rooms.entries()].filter(([, set]) => set.has(ws)).map(([room]) => room); presence(ws, false); leaveAll(ws); for (const room of joined) broadcastMembers(room); });
 });
 setInterval(() => wss.clients.forEach(c => { if (!c.alive) return c.terminate(); c.alive = false; c.ping(); }), 30000);
-server.listen(E.PORT || 8080, () => console.log('Chatly server listening on port ' + (E.PORT || 8080)));
+async function boot() {
+  await loadStore(); // MongoDB Atlas when MONGODB_URI is set, else db.json
+  server.listen(E.PORT || 8080, () => console.log('Chatly server listening on port ' + (E.PORT || 8080)));
+}
+boot();

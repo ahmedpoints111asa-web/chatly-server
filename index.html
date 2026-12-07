@@ -487,7 +487,18 @@ const fmtT = ts => new Date(ts).toLocaleTimeString(lang === 'ar' ? 'ar-EG' : 'en
 const listTime = ts => { const d = new Date(ts), n = new Date(); if (d.toDateString() === n.toDateString()) return fmtT(ts); if (d.toDateString() === new Date(n - 864e5).toDateString()) return T('yesterday'); return d.toLocaleDateString(lang === 'ar' ? 'ar-EG' : 'en-US', { day: 'numeric', month: 'short' }); };
 const dayLabel = ts => { const d = new Date(ts), n = new Date(), y = new Date(n - 864e5); if (d.toDateString() === n.toDateString()) return T('today'); if (d.toDateString() === y.toDateString()) return T('yesterday'); return d.toLocaleDateString([], { day: 'numeric', month: 'short', year: d.getFullYear() === n.getFullYear() ? undefined : 'numeric' }); };
 function toast(t, ms = 2600) { const e = h('div', { class: 'toast' }, t); $('#toasts').append(e); setTimeout(() => e.remove(), ms); }
+const fmtDur = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+/* Call-history entry text, e.g. "📞 مكالمة صوتية · صادرة · 02:15" or "📞 مكالمة فائتة · واردة". */
+function callLogText(m) {
+  const p = parse(m.text); const ar = lang === 'ar';
+  const icon = p.v ? '📹' : '📞';
+  const kind = p.m ? (ar ? 'مكالمة فائتة' : 'Missed call') : (p.v ? (ar ? 'مكالمة فيديو' : 'Video call') : (ar ? 'مكالمة صوتية' : 'Voice call'));
+  const dir = m.mine ? (ar ? 'صادرة' : 'Outgoing') : (ar ? 'واردة' : 'Incoming');
+  const dur = (!p.m && p.d > 0) ? ' · ' + fmtDur(p.d) : '';
+  return icon + ' ' + kind + ' · ' + dir + dur + ' · ' + fmtT(m.ts);
+}
 const parse = t => {
+  if (t.startsWith('CALL:')) { try { const j = JSON.parse(t.slice(5)); return { k: 'call', v: !!j.v, d: +j.d || 0, m: !!j.m }; } catch (e) { } }
   if (t.startsWith('POLL:')) { try { const j = JSON.parse(t.slice(5)); if (j && j.q && Array.isArray(j.o)) return { k: 'poll', q: String(j.q), o: j.o.map(String).slice(0, 6) }; } catch (e) { } }
   if (t.startsWith('VOTE:') || t.startsWith('TMV:')) return { k: 'ctl' };
   if (t.startsWith('SPL:')) return { k: 'spl', t: t.slice(4) };
@@ -508,6 +519,7 @@ function preview(m) {
   const p = parse(m.text);
   if (m.del) return T('deleted');
   if (p.k === 'poll') return '📊 ' + p.q; if (p.k === 'spl') return '🙈 ' + (lang === 'ar' ? 'رسالة مخفية' : 'Hidden message'); if (p.k === 'dice') return '🎲 ' + p.n; if (p.k === 'coin') return '🪙 ' + (p.h ? (lang === 'ar' ? 'صورة' : 'Heads') : (lang === 'ar' ? 'كتابة' : 'Tails')); if (p.k === 'ttt') return '❌⭕ ' + (lang === 'ar' ? 'لعبة إكس أو' : 'Tic-Tac-Toe'); if (p.k === 'ctl') return '…';
+  if (p.k === 'call') return (p.v ? '📹 ' : '📞 ') + (p.m ? (lang === 'ar' ? 'مكالمة فائتة' : 'Missed call') : (lang === 'ar' ? 'مكالمة' : 'Call') + (p.d > 0 ? ' ' + fmtDur(p.d) : ''));
   if (p.k === 'img') return T('photo'); if (p.k === 'voice') return T('voice') + ' ' + Math.floor(p.dur / 60) + ':' + String(p.dur % 60).padStart(2, '0');
   if (p.k === 'stku' || p.k === 'vstk') return T('sticker');
   if (p.k === 'stk') { const st = STK_PACK.find(x => x.img === +p.n); return st ? st.e + ' ' + stkLabel(st) : (SND[+p.n] || p.n); }
@@ -895,7 +907,7 @@ addEventListener('online', () => { if (!wsOK) { retry = 0; connect(); } });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (!wsOK && S.me) { retry = 0; clearTimeout(hbT); connect(); } if (cur) markRead(cur); } });
 function joinAll() { for (const c of Object.values(S.chats)) if (!c.bot) tx({ t: 'join', room: c.room }); }
 async function onNet(m) {
-  if (m.t === 'cfg') { wsOK = true; if (m.ice) cfg.ice = m.ice; if (m.google !== undefined) { appCfg.google = !!m.google; appCfg.googleClientId = m.googleClientId || null; } ui.conn(); joinAll(); flushOutbox(); syncBlocks(); requestPeople(); requestFriends(); requestStories(); return; }
+  if (m.t === 'cfg') { wsOK = true; if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().then(p => { S.set.notif = p === 'granted'; saveNow(); }).catch(() => { }); if (m.ice) cfg.ice = m.ice; if (m.google !== undefined) { appCfg.google = !!m.google; appCfg.googleClientId = m.googleClientId || null; } ui.conn(); joinAll(); flushOutbox(); syncBlocks(); requestPeople(); requestFriends(); requestStories(); return; }
   if (m.t === 'nametaken') { ws.onclose = null; try { ws.close(); } catch (e) { } S.me = null; saveNow(); toast(T('taken')); ui.render(); return; }
   if (m.t === 'exists') { const f = existsWait[m.name]; if (f) { delete existsWait[m.name]; f(!!m.ok); } return; }
   if (m.t === 'stories') { storiesList = Array.isArray(m.stories) ? m.stories : []; renderStoriesBar(); return; }
@@ -909,7 +921,8 @@ async function onNet(m) {
     if (m.event === 'accepted' && m.peer) toast('🎉 @' + m.peer + ' — ' + T('friends'));
     ui.list(); if (cur) ui.chat(); return;
   }
-  if (m.t === 'friend-error') { toast(m.error === 'not_found' ? T('userNotFound') : m.error === 'self' ? T('ownUsername') : m.error === 'already_friends' ? T('alreadyFriends') : (m.error === 'already_pending' || m.error === 'pending_received') ? T('alreadyPending') : m.error === 'blocked' ? T('blockedUser') : T('friendReqs')); requestFriends(); return; }
+  if (m.t === 'missed') { for (const mc of (m.calls || [])) { const room = mc.room || dmRoom(mc.from, S.me); const c2 = ensureChat(room, mc.from); const entry = { id: rid(), from: mc.from, mine: false, text: 'CALL:' + JSON.stringify({ v: mc.video ? 1 : 0, d: 0, m: 1 }), ts: mc.ts || Date.now(), reacts: [] }; c2.msgs.push(entry); c2.last = entry.ts; if (cur !== c2.room) c2.unread = (c2.unread || 0) + 1; } save(); ui.list(); if (cur) ui.msgs(true); return; }
+  if (m.t === 'friend-error') { if (m.error === 'rate_limited') { toast(lang === 'ar' ? 'بعت طلبات صداقة كتير ورا بعض — استنى دقيقة.' : 'Too many friend requests — wait a minute.'); requestFriends(); return; } toast(m.error === 'not_found' ? T('userNotFound') : m.error === 'self' ? T('ownUsername') : m.error === 'already_friends' ? T('alreadyFriends') : (m.error === 'already_pending' || m.error === 'pending_received') ? T('alreadyPending') : m.error === 'blocked' ? T('blockedUser') : T('friendReqs')); requestFriends(); return; }
   if (m.t === 'friend-required') { toast(T('needFriendT')); requestFriends(); if (cur) ui.chat(); return; }
   if (m.t === 'search') { if (searchWaiter) searchWaiter(m.q, m.results || []); return; }
   if (m.t === 'lookup') { const w = lookupWaiters[m.name]; delete lookupWaiters[m.name]; if (w) w(m.ok ? m.profile : null); return; }
@@ -936,6 +949,8 @@ async function onNet(m) {
   }
   const find = id => c.msgs.find(x => x.id === id);
   if (m.t === 'sent') { const x = find(m.id); if (x && x.status < 1 || x && !x.status) { x.status = Math.max(x.status || 0, 1); delete outbox[m.id]; save(); ui.tick(x); } return; }
+  if (m.t === 'not-delivered') { const x = find(m.id); if (x) { x.status = -1; delete outbox[m.id]; save(); ui.tick(x); } return; }
+  if (m.t === 'rate') { toast(lang === 'ar' ? 'بتبعت بسرعة أوي — استنى دقيقة وجرب تاني.' : 'You are sending too fast — wait a minute and try again.'); return; }
   if (m.t === 'dlv') { const x = find(m.id); if (x && x.mine && (x.status || 0) < 2) { x.status = 2; save(); ui.tick(x); } return; }
   if (m.t === 'read') { let ch = false; for (const x of c.msgs) if (x.mine && (x.status || 0) < 3 && (x.status || 0) >= 1) { x.status = 3; ch = true; } if (ch) { save(); if (cur === c.room) ui.msgs(); ui.list(); } return; }
   if (m.t === 'typing') { typingT[c.room] = Date.now() + 3000; ui.typing(); setTimeout(ui.typing, 3100); return; }
@@ -976,6 +991,21 @@ setInterval(() => { const n = Date.now(); let ch = false; for (const c of Object
 function updTitle() { const n = Object.values(S.chats).reduce((a, c) => a + (c.muted ? 0 : c.unread || 0), 0); document.title = (n ? `(${n}) ` : '') + 'Chatly'; }
 /* sounds / notifications */
 let actx; function beep() { if (!S.set.sound) return; try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); const o = actx.createOscillator(), g = actx.createGain(); o.type = 'sine'; o.frequency.value = 880; g.gain.setValueAtTime(.001, actx.currentTime); g.gain.exponentialRampToValueAtTime(.12, actx.currentTime + .02); g.gain.exponentialRampToValueAtTime(.001, actx.currentTime + .25); o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + .26); } catch (e) { } }
+/* Incoming-call system notification (WhatsApp-style): shows even while the
+   tab is in the background. The browser permission is asked once, right
+   after connecting (see the 'cfg' handler). NOTE: with the tab fully
+   closed, a real push needs a server Push subscription — that part is not
+   set up here; instead the server stores the call as "missed" and shows
+   it when you next open Chatly (see the 'missed' handler). */
+function notifyCall(c, video) {
+  if (!('Notification' in window)) return;
+  const body = video ? (lang === 'ar' ? 'مكالمة فيديو واردة' : 'Incoming video call') : (lang === 'ar' ? 'مكالمة صوتية واردة' : 'Incoming voice call');
+  const show = () => { const opts = { body, icon: '/icon.svg', badge: '/icon.svg', tag: 'call:' + c.room, data: { url: location.pathname }, requireInteraction: true };
+    if (navigator.serviceWorker && navigator.serviceWorker.ready) navigator.serviceWorker.ready.then(reg => reg.showNotification(c.title, opts)).catch(() => { try { new Notification(c.title, opts); } catch (e) { } });
+    else { try { new Notification(c.title, opts); } catch (e) { } } };
+  if (Notification.permission === 'granted') show();
+  else if (Notification.permission === 'default') Notification.requestPermission().then(p => { if (p === 'granted') { S.set.notif = true; saveNow(); show(); } }).catch(() => { });
+}
 function notify(c, m) {
   updTitle();
   if (!S.set.notif || c.muted || !('Notification' in window) || Notification.permission !== 'granted') return;
@@ -1249,7 +1279,7 @@ ui.conn = function () { const e = $('#conn'); if (!e) return; e.textContent = ws
 const avatar = (c, sm) => { const ph = c.photo || (c.title === S.me ? S.photo : null); if (ph) return h('div', { class: 'av' + (sm ? ' sm' : ''), style: { padding: '0', overflow: 'hidden' } }, h('img', { src: ph, alt: '', style: { width: '100%', height: '100%', objectFit: 'cover', display: 'block' } })); return h('div', { class: 'av' + (sm ? ' sm' : ''), style: { background: c.bot ? 'var(--grad)' : avGrad(c.title) } }, c.bot ? h('span', { html: ic('bot'), style: { display: 'contents' } }) : (c.dm ? c.title.slice(0, 1) : h('span', { html: ic('users'), style: { display: 'contents' } })), (c.dm && !sm && peerOnline(c)) ? h('i', { class: 'dot' }) : null); };
 const peerOnline = c => { const p = presence[c.room]; return p && c.peer && p[c.peer]; };
 const TK1 = '<svg viewBox="0 0 18 12"><path d="M4 6.5l3 3L14 2.5"/></svg>', TK2 = '<svg viewBox="0 0 18 12"><path d="M1.5 6.5l3 3L11 2.5M7.5 9.2l.5.4L15 2.5"/></svg>', TK0 = '<svg viewBox="0 0 18 12"><circle cx="9" cy="6" r="4.2"/><path d="M9 3.8V6l1.5 1"/></svg>';
-const tickEl = (m, nolive) => h('span', { class: 'tk' + (m.status === 3 ? ' r' : ''), 'data-tk': nolive ? null : m.id, html: m.status >= 2 ? TK2 : m.status === 1 ? TK1 : TK0 });
+const tickEl = (m, nolive) => h('span', { class: 'tk' + (m.status === 3 ? ' r' : ''), 'data-tk': nolive ? null : m.id, html: m.status === -1 ? '<span style="color:#ff5c5c" title="Not delivered">✕</span>' : m.status >= 2 ? TK2 : m.status === 1 ? TK1 : TK0 });
 ui.list = function () {
   if (!listEl) return; const tabs = $('#tabs'); tabs.innerHTML = '';
   for (const [k, l] of [['all', 'all'], ['dm', 'personal'], ['room', 'groups'], ['channel', 'channels'], ['unread', 'unread'], ['arch', 'archived']]) tabs.append(h('button', { class: 'tab' + (tab === k ? ' on' : ''), onclick: () => { tab = k; ui.list(); } }, T(l)));
@@ -1309,10 +1339,14 @@ ui.chat = async function () {
   if (!c) { mainEl.append(h('div', { class: 'welcome' }, h('div', null, h('img', { src: asset('assets/icon-512.png'), alt: '' }), h('h2', null, 'Chatly Web'), h('p', null, lang === 'ar' ? 'اختار محادثة أو ابدأ واحدة جديدة.' : 'Pick a chat or start a new one.'), h('p', { style: { fontSize: '13px' }, html: lang === 'ar' ? 'نصيحة: <span class="kb">Ctrl+K</span> للبحث، <span class="kb">Esc</span> للإغلاق' : 'Tip: <span class="kb">Ctrl+K</span> searches chats, <span class="kb">Esc</span> closes things' })))); return; }
   const avEl = avatar(c, true); avEl.style.cursor = 'pointer'; avEl.onclick = () => profileCard(c);
   const canCall = !c.bot && !c.channel && (!c.dm || isFriend(c.peer));
+  // Show the call buttons faded (with a hint) when the only blocker is
+  // "not friends yet", instead of hiding them. Keep them hidden for bot
+  // chats and channels, where calls are not possible at all.
+  const callHint = (c.dm && c.peer && !isFriend(c.peer)) ? (lang === 'ar' ? 'ضيفه كصديق الأول عشان تتصل بيه' : 'Add as a friend first to call') : null;
   const hdr = h('div', { class: 'hdr' }, h('button', { class: 'ibtn back', onclick: closeChat, html: ic('back') }), avEl, h('div', { class: 'ti', id: 'ti', title: lang === 'ar' ? 'معلومات المحادثة' : 'Chat info', onclick: () => profileCard(c) }),
     (!c.dm && !c.bot && !c.channel) ? h('button', { class: 'ibtn', title: lang === 'ar' ? 'إضافة أعضاء' : 'Add members', onclick: () => addMembers(c), html: ic('uplus') }) : null,
-    canCall ? h('button', { class: 'ibtn', title: lang === 'ar' ? 'مكالمة صوتية' : 'Voice call', onclick: () => startCall(c, false), html: ic('phone') }) : null,
-    canCall ? h('button', { class: 'ibtn', title: lang === 'ar' ? 'مكالمة فيديو' : 'Video call', onclick: () => startCall(c, true), html: ic('video') }) : null,
+    (!c.bot && !c.channel) ? h('button', { class: 'ibtn', title: callHint || (lang === 'ar' ? 'مكالمة صوتية' : 'Voice call'), style: canCall ? null : { opacity: .45 }, onclick: () => { if (canCall) startCall(c, false); else toast(callHint || T('needFriendT')); }, html: ic('phone') }) : null,
+    (!c.bot && !c.channel) ? h('button', { class: 'ibtn', title: callHint || (lang === 'ar' ? 'مكالمة فيديو' : 'Video call'), style: canCall ? null : { opacity: .45 }, onclick: () => { if (canCall) startCall(c, true); else toast(callHint || T('needFriendT')); }, html: ic('video') }) : null,
     h('button', { class: 'ibtn', title: lang === 'ar' ? 'خيارات' : 'Options', onclick: ev => chatMenu(c, ev, true), html: ic('dots') }));
   const wall = h('div', { class: 'wall' }); const ws0 = await wallStyle(c.wall || S.set.wall); if (ws0.photo) wall.classList.add('photo'); Object.assign(wall.style, ws0);
   const msgs = h('div', { class: 'msgs', id: 'msgs' }), typ = h('div', { class: 'typing', id: 'typ' });
@@ -1349,6 +1383,7 @@ ui.msgs = function (scroll) {
   if (scroll || near) { box.scrollTop = box.scrollHeight; setTimeout(() => { box.scrollTop = box.scrollHeight; }, 60); } else box.scrollTop = old;
 };
 function msgEl(c, m) {
+  if (parse(m.text).k === 'call') return h('div', { class: 'sysm' }, callLogText(m));
   const p = parse(m.text), big = !m.del && (p.k === 'stk' || p.k === 'stk2' || p.k === 'stku' || (p.k === 'txt' && isEmojiOnly(m.text)));
   const sf = searchQ && searchQ.trim() && !m.del && m.text.toLowerCase().includes(searchQ.toLowerCase());
   const body = []; const bub = h('div', { class: 'bub' });
@@ -1832,7 +1867,7 @@ function openSettings() {
         h('button', { class: 'btn sec', onclick: openQrInvite }, lang === 'ar' ? 'دعوة بـ QR' : 'QR invite'),
         h('button', { class: 'btn sec', onclick: openStarred }, lang === 'ar' ? '⭐ الرسايل المميزة' : '⭐ Starred messages'),
         h('button', { class: 'btn sec', onclick: exportMyData }, lang === 'ar' ? 'تحميل نسخة من بياناتي' : 'Download my data backup')),
-      h('p', { style: { color: 'var(--sub)', fontSize: '12.5px', lineHeight: 1.6 } }, lang === 'ar' ? 'الإشعارات بتوصلك وChatly مفتوح في الخلفية. الإشعارات والتبويب مقفول تماماً محتاجة إعداد Push إضافي على السيرفر.' : 'Notifications arrive while Chatly is open in the background. Alerts with the tab fully closed need extra server Push setup.'),
+      h('p', { style: { color: 'var(--sub)', fontSize: '12.5px', lineHeight: 1.6 } }, lang === 'ar' ? 'الإشعارات بتوصلك وChatly مفتوح في الخلفية، والمكالمات الفائتة بتظهر لما تفتح التطبيق تاني. الإشعار والتبويب مقفول تماماً محتاج إعداد Push إضافي على السيرفر.' : 'Notifications arrive while Chatly is open in the background, and missed calls show up when you next open Chatly. Alerts with the tab fully closed need extra server Push setup.'),
       h('label', null, T('lang')), seg([['en', 'English'], ['ar', 'العربية']], lang, k => { setLang(k); v.remove(); }),
       h('label', null, T('theme')), seg([['dark', T('dark')], ['light', T('light')], ['amoled', T('amoled')]], S.set.theme, k => { S.set.theme = k; save(); applyTheme(); draw(); }),
       h('label', null, T('accent')), h('div', { class: 'sw' }, ACC.map((a, i) => h('button', { class: S.set.accent === i ? 'on' : '', style: { background: `linear-gradient(135deg,${a[0]},${a[1]})` }, onclick: () => { S.set.accent = i; save(); applyTheme(); draw(); } }))),
@@ -1878,21 +1913,40 @@ async function startCall(c, video) {
   if (!c.dm && !c.bot) toast(lang === 'ar' ? 'مكالمة غرفة: أول حد يرد هو اللي هيتكلم معاك.' : 'Room call: the first person to answer joins you.');
   try { call = { room: c.room, c, video, role: 'caller', pending: [] }; call.local = await getLocal(video); callUI(c, 'calling', video); tx({ t: 'sig', room: c.room, kind: 'ring', video }); call.to = setTimeout(() => { toast(T('noAnswer')); endCall(true); }, 45000); } catch (e) { toast(T('callFail')); cleanCall(); }
 }
-function mkPC() { const pc = new RTCPeerConnection({ iceServers: cfg.ice }); call.pc = pc; call.remote = new MediaStream(); call.local.getTracks().forEach(t => pc.addTrack(t, call.local)); pc.ontrack = e => { e.streams[0].getTracks().forEach(t => call.remote.addTrack(t)); const rv = $('.call video'); if (rv) { rv.srcObject = call.remote; rv.play().catch(() => { }); } }; pc.onicecandidate = e => { if (e.candidate) tx({ t: 'sig', room: call.room, kind: 'ice', mid: e.candidate.sdpMid, idx: e.candidate.sdpMLineIndex, cand: e.candidate.candidate }); }; pc.onconnectionstatechange = () => { if (pc.connectionState === 'connected') callConnected(); if (['failed', 'closed'].includes(pc.connectionState)) endCall(false); }; return pc; }
-function callConnected() { if (call.t0) return; call.t0 = Date.now(); clearTimeout(call.to); call.tm = setInterval(() => { const s = Math.floor((Date.now() - call.t0) / 1000); const e = $('#cs'); if (e) e.textContent = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); }, 500); }
+function mkPC() { const pc = new RTCPeerConnection({ iceServers: cfg.ice }); call.pc = pc; call.remote = new MediaStream(); call.local.getTracks().forEach(t => pc.addTrack(t, call.local)); pc.ontrack = e => { e.streams[0].getTracks().forEach(t => call.remote.addTrack(t)); const rv = $('.call video'); if (rv) { rv.srcObject = call.remote; rv.play().catch(() => { }); } }; pc.onicecandidate = e => { if (e.candidate) tx({ t: 'sig', room: call.room, kind: 'ice', mid: e.candidate.sdpMid, idx: e.candidate.sdpMLineIndex, cand: e.candidate.candidate }); }; pc.onconnectionstatechange = () => { if (pc.connectionState === 'connected') { call.reconnecting = false; clearTimeout(call.reT); callConnected(); } if (pc.connectionState === 'disconnected') { call.reconnecting = true; const e = $('#cs'); if (e) e.textContent = lang === 'ar' ? 'جارٍ إعادة الاتصال…' : 'Reconnecting…'; clearTimeout(call.reT); call.reT = setTimeout(() => { if (call && call.pc && call.pc.connectionState === 'disconnected') { toast(lang === 'ar' ? 'انقطع الاتصال' : 'Connection lost'); endCall(false); } }, 10000); } if (['failed', 'closed'].includes(pc.connectionState)) endCall(false); }; return pc; }
+function callConnected() { if (call.t0) return; call.t0 = Date.now(); clearTimeout(call.to); call.tm = setInterval(() => { const s = Math.floor((Date.now() - call.t0) / 1000); const e = $('#cs'); if (e) e.textContent = call.reconnecting ? (lang === 'ar' ? 'جارٍ إعادة الاتصال…' : 'Reconnecting…') : String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); }, 500); }
 async function callSig(c, m) {
-  if (m.kind === 'ring') { if (c.dm && c.peer && isBlocked(c.peer)) return tx({ t: 'sig', room: c.room, kind: 'busy' }); if (call) return tx({ t: 'sig', room: c.room, kind: 'busy' }); call = { room: c.room, c, video: !!m.video, role: 'callee', pending: [] }; callUI(c, 'ringing'); beep(); call.to = setTimeout(() => endCall(false), 45000); return; }
+  if (m.kind === 'ring') { if (c.dm && c.peer && isBlocked(c.peer)) return tx({ t: 'sig', room: c.room, kind: 'busy' }); if (call) return tx({ t: 'sig', room: c.room, kind: 'busy' }); call = { room: c.room, c, video: !!m.video, role: 'callee', pending: [] }; callUI(c, 'ringing'); beep(); notifyCall(c, !!m.video); call.to = setTimeout(() => endCall(false), 45000); return; }
   if (!call || call.room !== c.room) return;
   if (m.kind === 'busy') { toast(T('busy')); return endCall(false); }
   if (m.kind === 'end') { toast(T('callEnded')); return endCall(false); }
   if (m.kind === 'accept' && call.role === 'caller' && !call.pc) { clearTimeout(call.to); const pc = mkPC(); const o = await pc.createOffer(); await pc.setLocalDescription(o); tx({ t: 'sig', room: call.room, kind: 'offer', sdp: o.sdp }); callUI(c, 'connecting'); return; }
+  if (m.kind === 'accept' && call.role === 'caller' && call.pc) { tx({ t: 'sig', room: call.room, kind: 'busy', to: m.from }); return; } // second simultaneous room-call accept: only that caller gets 'busy'
   if (m.kind === 'offer' && call.role === 'callee') { const pc = call.pc || mkPC(); await pc.setRemoteDescription({ type: 'offer', sdp: m.sdp }); for (const x of call.pending) await pc.addIceCandidate(x).catch(() => { }); call.pending = []; const a = await pc.createAnswer(); await pc.setLocalDescription(a); tx({ t: 'sig', room: call.room, kind: 'answer', sdp: a.sdp }); return; }
   if (m.kind === 'answer' && call.pc) { await call.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp }); for (const x of call.pending) await call.pc.addIceCandidate(x).catch(() => { }); call.pending = []; return; }
   if (m.kind === 'ice') { const cand = { sdpMid: m.mid, sdpMLineIndex: m.idx, candidate: m.cand }; if (call.pc && call.pc.remoteDescription) call.pc.addIceCandidate(cand).catch(() => { }); else call.pending.push(cand); }
 }
 async function acceptCall() { try { clearTimeout(call.to); call.local = await getLocal(call.video); mkPC(); callUI(call.c, 'connecting'); tx({ t: 'sig', room: call.room, kind: 'accept' }); } catch (e) { toast(T('callFail')); endCall(true, 'end'); } }
-function endCall(notify, kind) { if (call && notify) tx({ t: 'sig', room: call.room, kind: kind || 'end' }); cleanCall(); }
-function cleanCall() { if (!call) return; clearTimeout(call.to); clearInterval(call.tm); try { call.pc && call.pc.close(); } catch (e) { } call.local && call.local.getTracks().forEach(t => t.stop()); call = null; document.querySelectorAll('.call').forEach(x => x.remove()); }
+/* Call history (WhatsApp-style): after every call ends, a small entry is
+   added inside the chat — voice/video, duration, or "missed" when nobody
+   answered. Stored like any other local message, so it survives reloads. */
+function logCall(c, o) {
+  if (!c) return;
+  const entry = { id: rid(), from: o.dir === 'out' ? S.me : (c.peer || ''), mine: o.dir === 'out', text: 'CALL:' + JSON.stringify({ v: o.video ? 1 : 0, d: Math.max(0, Math.round(o.dur || 0)), m: o.missed ? 1 : 0 }), ts: Date.now(), reacts: [] };
+  c.msgs.push(entry); c.last = entry.ts;
+  if (cur === c.room) { save(); ui.msgs(true); }
+  else { c.unread = (c.unread || 0) + 1; save(); ui.list(); }
+}
+function endCall(notify, kind) {
+  if (call) {
+    // Call-history entry (once per call, on this side): duration when the
+    // call connected, otherwise "missed".
+    if (!call.logged) { call.logged = true; const dur = call.t0 ? (Date.now() - call.t0) / 1000 : 0; logCall(call.c, { video: call.video, dur, missed: !call.t0, dir: call.role === 'caller' ? 'out' : 'in' }); }
+    if (notify) tx({ t: 'sig', room: call.room, kind: kind || 'end' });
+  }
+  cleanCall();
+}
+function cleanCall() { if (!call) return; clearTimeout(call.to); clearInterval(call.tm); clearTimeout(call.reT); try { call.pc && call.pc.close(); } catch (e) { } call.local && call.local.getTracks().forEach(t => t.stop()); call = null; document.querySelectorAll('.call').forEach(x => x.remove()); }
 /* ---------- boot ---------- */
 addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); const i = $('#qs'); if (cur && app) { cur = null; app.classList.remove('in-chat'); ui.chat(); ui.list(); } i && i.focus(); } if (e.key === 'Escape') { document.querySelectorAll('.menu,.veil,.lb').forEach(x => x.remove()); } });
 const vv = window.visualViewport; if (vv) vv.addEventListener('resize', () => { const m = $('#msgs'); if (m && m.scrollHeight - m.scrollTop - m.clientHeight < 400) m.scrollTop = m.scrollHeight; });
