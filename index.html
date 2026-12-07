@@ -662,12 +662,45 @@ const friendStateOf = name => {
 };
 const isFriend = name => friendStateOf(name) === 'friends';
 const requestFriends = () => tx({ t: 'friends' });
+let profileVeil = null, profileName = null;
+function refreshProfile() {
+  if (!profileVeil || !document.body.contains(profileVeil) || !profileName) { profileVeil = null; return; }
+  const n = profileName; profileVeil = null; profileName = null;
+  openProfileByUsername(n);
+}
+function refreshFriendUI() {
+  ui.list(); if (cur) ui.chat();
+  refreshAlerts(); refreshProfile();
+}
 function friendAction(action, name) {
-  if (action === 'request') tx({ t: 'friend-request', to: name });
-  else if (action === 'accept') tx({ t: 'friend-accept', from: name });
-  else if (action === 'reject') tx({ t: 'friend-reject', from: name });
-  else if (action === 'cancel') tx({ t: 'friend-cancel', to: name });
-  else if (action === 'remove') tx({ t: 'friend-remove', user: name });
+  name = cleanName(name); if (!name || name === S.me) return;
+  let sent = false;
+  const stub = n => ({ name: n, username: n, display: n, photo: null, bio: '', online: false, state: 'pending_sent', mutual: 0, ts: Date.now() });
+  if (action === 'request') {
+    friendData.incoming = friendData.incoming.filter(f => f.name !== name);
+    if (!friendData.outgoing.some(f => f.name === name)) friendData.outgoing.push(stub(name));
+    sent = tx({ t: 'friend-request', to: name });
+  }
+  else if (action === 'accept') {
+    const p = friendData.incoming.find(f => f.name === name);
+    friendData.incoming = friendData.incoming.filter(f => f.name !== name);
+    if (p && !friendData.friends.some(f => f.name === name)) friendData.friends.push(Object.assign({}, p, { state: 'friends' }));
+    sent = tx({ t: 'friend-accept', from: name });
+  }
+  else if (action === 'reject') {
+    friendData.incoming = friendData.incoming.filter(f => f.name !== name);
+    sent = tx({ t: 'friend-reject', from: name });
+  }
+  else if (action === 'cancel') {
+    friendData.outgoing = friendData.outgoing.filter(f => f.name !== name);
+    sent = tx({ t: 'friend-cancel', to: name });
+  }
+  else if (action === 'remove') {
+    friendData.friends = friendData.friends.filter(f => f.name !== name);
+    sent = tx({ t: 'friend-remove', user: name });
+  }
+  refreshFriendUI();
+  if (!sent) toast(lang === 'ar' ? 'مفيش اتصال دلوقتي — دوس تاني أول ما الاتصال يرجع.' : 'No connection right now — tap again once it is back.');
   setTimeout(requestFriends, 350); setTimeout(requestPeople, 400);
 }
 function friendBtn(name, closeFirst) {
@@ -693,13 +726,14 @@ function friendRow(p, sub) {
 function openProfileByUsername(name) {
   name = cleanName(name); if (!name) return;
   const show = prof => {
+    profileName = name;
     document.querySelectorAll('.veil').forEach(x => x.remove());
     const st = friendStateOf(name);
     const acts = [friendBtn(name, true)];
     if (st === 'friends') acts.push(h('button', { class: 'fbtn danger', onclick: () => { friendAction('remove', name); document.querySelectorAll('.veil').forEach(x => x.remove()); } }, T('unfriend')));
     acts.push(h('button', { class: 'fbtn ghost', onclick: () => { setBlocked(name, st !== 'blocked'); document.querySelectorAll('.veil').forEach(x => x.remove()); } }, st === 'blocked' ? T('unblock') : T('block')));
     acts.push(h('button', { class: 'fbtn ghost', onclick: () => reportUser(name) }, T('report')));
-    modal('', h('div', { class: 'pcard' },
+    profileVeil = modal('', h('div', { class: 'pcard' },
       h('div', { class: 'pav' }, avatar({ title: prof.display || name, dm: true, peer: name, photo: prof.photo })),
       h('h2', null, prof.display || name),
       h('p', { class: 'uname' }, '@' + name),
@@ -919,7 +953,7 @@ async function onNet(m) {
     friendData = { friends: m.friends || [], incoming: m.incoming || [], outgoing: m.outgoing || [] };
     if (m.event === 'request' && friendData.incoming.some(f => f.name === m.peer)) { toast('👋 @' + m.peer + ' — ' + T('friendReqs')); beep(); if (S.set.notif && 'Notification' in window && Notification.permission === 'granted') { try { new Notification('Chatly', { body: '@' + m.peer + ' — ' + T('friendReqs'), icon: '/icon.svg' }); } catch (e) { } } }
     if (m.event === 'accepted' && m.peer) toast('🎉 @' + m.peer + ' — ' + T('friends'));
-    ui.list(); if (cur) ui.chat(); return;
+    refreshFriendUI(); return;
   }
   if (m.t === 'missed') { for (const mc of (m.calls || [])) { const room = mc.room || dmRoom(mc.from, S.me); const c2 = ensureChat(room, mc.from); const entry = { id: rid(), from: mc.from, mine: false, text: 'CALL:' + JSON.stringify({ v: mc.video ? 1 : 0, d: 0, m: 1 }), ts: mc.ts || Date.now(), reacts: [] }; c2.msgs.push(entry); c2.last = entry.ts; if (cur !== c2.room) c2.unread = (c2.unread || 0) + 1; } save(); ui.list(); if (cur) ui.msgs(true); return; }
   if (m.t === 'friend-error') { if (m.error === 'rate_limited') { toast(lang === 'ar' ? 'بعت طلبات صداقة كتير ورا بعض — استنى دقيقة.' : 'Too many friend requests — wait a minute.'); requestFriends(); return; } toast(m.error === 'not_found' ? T('userNotFound') : m.error === 'self' ? T('ownUsername') : m.error === 'already_friends' ? T('alreadyFriends') : (m.error === 'already_pending' || m.error === 'pending_received') ? T('alreadyPending') : m.error === 'blocked' ? T('blockedUser') : T('friendReqs')); requestFriends(); return; }
@@ -1264,7 +1298,8 @@ ui.rail = function () {
     h('button', { class: 'rl', onclick: openSettings, html: ic('gear') + '<span>' + T('settings') + '</span>' }),
     h('div', { class: 'rl-me', onclick: openSettings }, avatar({ title: S.me, dm: true }, true)));
 };
-function openAlerts() {
+let alertsVeil = null;
+function alertsBody() {
   const ar = lang === 'ar';
   const unread = Object.values(S.chats).filter(c => c.unread && !c.arch).sort((a, b) => (b.last || 0) - (a.last || 0));
   const body = h('div', null);
@@ -1273,7 +1308,7 @@ function openAlerts() {
   if (!unread.length && !friendData.incoming.length) body.append(h('p', { style: { color: 'var(--sub)', lineHeight: 1.6 } }, ar ? 'مفيش تنبيهات جديدة. الرسايل اللي لسه مقرأتهاش هتظهر هنا.' : 'No new alerts. Unread messages will show up here.'));
   for (const c of unread) {
     const lm = [...c.msgs].reverse().find(x => parse(x.text).k !== 'ctl');
-    body.append(h('div', { class: 'row', onclick: () => { v.remove(); openChat(c.room); } }, avatar(c, true),
+    body.append(h('div', { class: 'row', onclick: () => { if (alertsVeil) alertsVeil.remove(); openChat(c.room); } }, avatar(c, true),
       h('div', { class: 'rb' }, h('div', { class: 'rt' }, h('b', null, c.title), h('small', null, lm ? listTime(lm.ts) : '')),
         h('div', { class: 'rs' }, h('span', null, lm ? preview(lm) : ''), h('i', { class: 'badge' }, c.unread)))));
   }
@@ -1284,8 +1319,18 @@ function openAlerts() {
       S.set.notif = p === 'granted'; saveNow();
       toast(S.set.notif ? (ar ? 'الإشعارات شغالة' : 'Notifications on') : (ar ? 'الإشعارات مقفولة من المتصفح' : 'Notifications are blocked by the browser'));
     } }, ar ? 'فعّل إشعارات المتصفح' : 'Enable browser notifications'),
-    h('button', { class: 'btn sec', onclick: () => { tab = 'unread'; v.remove(); ui.list(); } }, ar ? 'شوف غير المقروء' : 'View unread')));
-  const v = modal(ar ? 'التنبيهات' : 'Alerts', body, true);
+    h('button', { class: 'btn sec', onclick: () => { tab = 'unread'; if (alertsVeil) alertsVeil.remove(); ui.list(); } }, ar ? 'شوف غير المقروء' : 'View unread')));
+  return body;
+}
+function refreshAlerts() {
+  if (!alertsVeil || !document.body.contains(alertsVeil)) { alertsVeil = null; return; }
+  const m = alertsVeil.querySelector('.modal');
+  if (!m || !m.children[1]) return;
+  m.children[1].replaceWith(alertsBody());
+}
+function openAlerts() {
+  const v = modal(lang === 'ar' ? 'التنبيهات' : 'Alerts', alertsBody(), true);
+  alertsVeil = v;
 }
 ui.quick = function () {
   if (!quickEl) return; quickEl.innerHTML = '';
