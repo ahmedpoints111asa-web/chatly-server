@@ -52,7 +52,7 @@ svg.ic{width:1.3em;height:1.3em;fill:none;stroke:currentColor;stroke-width:1.9;s
 .search{margin:10px 16px 6px;display:flex;align-items:center;gap:10px;background:var(--panel2);border:1px solid var(--line);border-radius:16px;padding:0 14px;color:var(--sub);transition:.2s}
 .search:focus-within{border-color:color-mix(in srgb,var(--acc) 60%,transparent);box-shadow:0 0 0 4px color-mix(in srgb,var(--acc) 14%,transparent)}
 .search input{flex:1;background:none;border:0;outline:0;padding:12px 0;color:var(--tx)}
-.tabs{display:flex;gap:6px;padding:8px 16px 10px}
+.tabs{display:flex;gap:6px;padding:8px 16px 10px;flex-wrap:wrap}
 .tab{padding:7px 16px;border-radius:99px;font-size:13px;font-weight:650;color:var(--sub);transition:.2s}
 .tab:hover{color:var(--tx)}
 .tab.on{background:var(--grad);color:var(--onacc);box-shadow:0 6px 16px color-mix(in srgb,var(--acc) 35%,transparent)}
@@ -293,7 +293,7 @@ canvas.sk{width:100%;border-radius:16px;background:#fff;touch-action:none;cursor
 /* vNext: clearer type, no duplicate quick panel, roomier desktop */
 :root{--sub:#b8bddb}
 body{font-size:15.5px}
-.app{grid-template-columns:88px min(410px,32vw) 1fr}
+@media(min-width:821px){.app{grid-template-columns:88px min(410px,32vw) 1fr}}
 @media(min-width:1280px){.app{grid-template-columns:88px 410px 1fr;max-width:1560px}.quick{display:none!important}}
 .rl{font-size:12.5px;color:var(--sub);width:72px}
 .rt small{font-size:12.5px;color:var(--sub)}
