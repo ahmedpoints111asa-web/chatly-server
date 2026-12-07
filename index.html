@@ -706,6 +706,7 @@ function friendAction(action, name) {
   }
   refreshFriendUI();
   if (!sent) toast(lang === 'ar' ? 'مفيش اتصال دلوقتي — دوس تاني أول ما الاتصال يرجع.' : 'No connection right now — tap again once it is back.');
+  else if (action === 'accept') { document.querySelectorAll('.veil').forEach(x => x.remove()); openDm(name); }
   setTimeout(requestFriends, 350); setTimeout(requestPeople, 400);
 }
 function friendBtn(name, closeFirst) {
