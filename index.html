@@ -907,7 +907,7 @@ addEventListener('online', () => { if (!wsOK) { retry = 0; connect(); } });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (!wsOK && S.me) { retry = 0; clearTimeout(hbT); connect(); } if (cur) markRead(cur); } });
 function joinAll() { for (const c of Object.values(S.chats)) if (!c.bot) tx({ t: 'join', room: c.room }); }
 async function onNet(m) {
-  if (m.t === 'cfg') { wsOK = true; if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().then(p => { S.set.notif = p === 'granted'; saveNow(); }).catch(() => { }); if (m.ice) cfg.ice = m.ice; if (m.google !== undefined) { appCfg.google = !!m.google; appCfg.googleClientId = m.googleClientId || null; } ui.conn(); joinAll(); flushOutbox(); syncBlocks(); requestPeople(); requestFriends(); requestStories(); return; }
+  if (m.t === 'cfg') { wsOK = true; if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().then(p => { S.set.notif = p === 'granted'; saveNow(); }).catch(() => { }); if (m.ice) cfg.ice = m.ice; if (m.google !== undefined) { appCfg.google = !!m.google; appCfg.googleClientId = m.googleClientId || null; } ui.conn(); joinAll(); flushOutbox(); syncBlocks(); requestPeople(); requestFriends(); requestStories(); setupPush(); return; }
   if (m.t === 'nametaken') { ws.onclose = null; try { ws.close(); } catch (e) { } S.me = null; saveNow(); toast(T('taken')); ui.render(); return; }
   if (m.t === 'exists') { const f = existsWait[m.name]; if (f) { delete existsWait[m.name]; f(!!m.ok); } return; }
   if (m.t === 'stories') { storiesList = Array.isArray(m.stories) ? m.stories : []; renderStoriesBar(); return; }
@@ -1061,11 +1061,34 @@ async function installApp() {
       ? 'على أندرويد/كمبيوتر: افتح قائمة المتصفح واختار «تثبيت التطبيق» أو «Add to Home screen». على آيفون: دوس زر المشاركة وبعدين «إضافة إلى الشاشة الرئيسية». بعد التثبيت Chatly هيفتح زي تطبيق عادي.'
       : 'On Android/desktop: open the browser menu and choose “Install app” or “Add to Home screen”. On iPhone: tap Share, then “Add to Home Screen”. Chatly will then open like a normal app.')));
 }
+/* ---------- Web Push (free): real push even with the tab fully closed ----------
+   After login the client subscribes with the server's VAPID public key and
+   sends the subscription to /api/push/subscribe. The server then pushes
+   incoming calls + DM messages through the browser push service while the
+   tab is closed; the service worker shows the notification (Accept opens
+   the chat so you can call back). If permission is denied (or the server
+   has no VAPID keys) everything still works — missed calls are recorded
+   and shown on next open. */
+let pushSetupDone = false;
+function urlB64ToUint8Array(s) { s = (s || '').replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; const raw = atob(s); const out = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i); return out; }
+async function setupPush() {
+  if (pushSetupDone || !('serviceWorker' in navigator) || !('PushManager' in window) || !S.token) return;
+  pushSetupDone = true;
+  try {
+    const cfg = await api('/api/push/vapid-public-key');
+    if (!cfg || !cfg.vapidPublicKey) return; // server push not configured
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(cfg.vapidPublicKey) });
+    await api('/api/push/subscribe', { token: S.token, subscription: sub.toJSON() });
+  } catch (e) { /* denied / unsupported: missed-call fallback still works */ }
+}
 async function enableNotifications() {
   if (!('Notification' in window)) { toast(AR3() ? 'الإشعارات مش مدعومة في المتصفح ده' : 'Notifications are not supported in this browser'); return false; }
   let p = Notification.permission;
   if (p !== 'granted') p = await Notification.requestPermission();
   S.set.notif = p === 'granted'; saveNow();
+  if (S.set.notif) setupPush();
   toast(S.set.notif
     ? (AR3() ? 'الإشعارات شغالة: هتوصلك تنبيهات بالرسايل الجديدة وChatly في الخلفية.' : 'Notifications on: you will be alerted to new messages while Chatly is in the background.')
     : (AR3() ? 'الإشعارات مقفولة من المتصفح، فعّلها من إعدادات الموقع.' : 'Notifications are blocked by the browser; allow them in site settings.'));
@@ -1867,7 +1890,7 @@ function openSettings() {
         h('button', { class: 'btn sec', onclick: openQrInvite }, lang === 'ar' ? 'دعوة بـ QR' : 'QR invite'),
         h('button', { class: 'btn sec', onclick: openStarred }, lang === 'ar' ? '⭐ الرسايل المميزة' : '⭐ Starred messages'),
         h('button', { class: 'btn sec', onclick: exportMyData }, lang === 'ar' ? 'تحميل نسخة من بياناتي' : 'Download my data backup')),
-      h('p', { style: { color: 'var(--sub)', fontSize: '12.5px', lineHeight: 1.6 } }, lang === 'ar' ? 'الإشعارات بتوصلك وChatly مفتوح في الخلفية، والمكالمات الفائتة بتظهر لما تفتح التطبيق تاني. الإشعار والتبويب مقفول تماماً محتاج إعداد Push إضافي على السيرفر.' : 'Notifications arrive while Chatly is open in the background, and missed calls show up when you next open Chatly. Alerts with the tab fully closed need extra server Push setup.'),
+      h('p', { style: { color: 'var(--sub)', fontSize: '12.5px', lineHeight: 1.6 } }, lang === 'ar' ? 'الإشعارات بتوصلك وChatly مفتوح في الخلفية، ولو التبويب مقفول تماماً بيوصلك إشعار فوري بالمكالمة أو الرسالة (Push) لو السيرفر متظبط عليه مفاتيح VAPID — والمكالمات الفائتة بتظهر لما تفتح التطبيق تاني. على آيفون الإشعار والتبويب مقفول محتاج تثبيت Chatly كتطبيق على الشاشة الرئيسية الأول.' : 'Notifications arrive while Chatly is open in the background, and with the tab fully closed you get an instant push for calls and messages when the server has VAPID keys configured — missed calls still show up when you next open Chatly. On iPhone, closed-tab push needs Chatly installed to the Home Screen first.'),
       h('label', null, T('lang')), seg([['en', 'English'], ['ar', 'العربية']], lang, k => { setLang(k); v.remove(); }),
       h('label', null, T('theme')), seg([['dark', T('dark')], ['light', T('light')], ['amoled', T('amoled')]], S.set.theme, k => { S.set.theme = k; save(); applyTheme(); draw(); }),
       h('label', null, T('accent')), h('div', { class: 'sw' }, ACC.map((a, i) => h('button', { class: S.set.accent === i ? 'on' : '', style: { background: `linear-gradient(135deg,${a[0]},${a[1]})` }, onclick: () => { S.set.accent = i; save(); applyTheme(); draw(); } }))),
@@ -1961,5 +1984,6 @@ const qp = new URLSearchParams(location.search).get('chat');
 if (qp) localStorage.setItem('chatly.pendingChat', qp);
 (function () { const pending = localStorage.getItem('chatly.pendingChat'); if (!pending || !S.me) return; const n = cleanName(pending); localStorage.removeItem('chatly.pendingChat'); if (n && n !== S.me) setTimeout(() => { requestFriends(); requestPeople(); setTimeout(() => { if (isFriend(n)) openDm(n); else openProfileByUsername(n); }, 600); }, 1500); })();
 if (!window.__A && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('/sw.js').catch(() => { });
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', ev => { const d = (ev && ev.data) || {}; if (d.type === 'chatly-push-open' && d.push && d.push.from) { try { const n = cleanName(d.push.from); if (n && n !== S.me) setTimeout(() => { requestFriends(); requestPeople(); setTimeout(() => { if (isFriend(n)) openDm(n); else openProfileByUsername(n); }, 600); }, 800); } catch (e) { } } });
 window.__chatly = { S, ui, sendMsg, openChat, friendAction, friendStateOf, isFriend, openProfileByUsername, openDm, STK_PACK, smartSearch, smartScore, get friendData() { return friendData; }, renderUsernameChoice, postStory, viewStories, openStarred, installApp, enableNotifications, sendFile, sendLocation, get stories() { return storiesList; } };
 </script></body></html>

@@ -23,3 +23,12 @@ services:
       # Leave it unset to keep using db.json (resets on free Render restarts).
       - key: MONGODB_URI
         sync: false
+      # FREE true push notifications (tab fully closed): generate VAPID keys
+      # once with `npx web-push generate-vapid-keys` and paste them here.
+      # Without them, push is disabled and missed calls are still recorded.
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        value: "mailto:chatly@example.com"

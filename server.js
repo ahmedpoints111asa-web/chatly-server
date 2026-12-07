@@ -10,6 +10,15 @@
 //                     also the only cross-origin origin allowed by CORS)
 //   REQUIRE_GOOGLE=1  only allow verified Google users
 //   TURN_URL, TURN_USER, TURN_PASS   your own TURN server for calls across strict networks
+//                     (free option: run coturn on an Oracle Cloud Always Free
+//                     VM — see coturn/README.md; otherwise a free shared
+//                     public TURN (OpenRelay) is used, best effort)
+//   VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT
+//                     Web Push keys for true push notifications with the tab
+//                     fully closed (free). Generate once:
+//                     npx web-push generate-vapid-keys
+//                     Without them, push is disabled and missed calls are
+//                     still recorded and shown on next open.
 //   MONGODB_URI       OPTIONAL free persistent storage: a MongoDB Atlas M0 (free tier,
 //                     512 MB, no card) connection string. When set, the DB is stored
 //                     as one document in the "chatly" collection instead of db.json,
@@ -42,7 +51,7 @@ const E = process.env;
    keep working the same way in both modes. */
 const DATA_DIR = process.env.CHATLY_DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
-const DEFAULT_DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [], stories: [], friendships: [], friendRequests: [], blockedBy: {}, guestClaims: {}, missedCalls: {} };
+const DEFAULT_DB = { users: {}, sessions: [], channels: [], channelMsgs: {}, config: {}, reports: [], stories: [], friendships: [], friendRequests: [], blockedBy: {}, guestClaims: {}, missedCalls: {}, pushSubs: {} };
 let DB = JSON.parse(JSON.stringify(DEFAULT_DB));
 let mongoClient = null, mongoColl = null;
 function loadFileStore() { try { const raw = fs.readFileSync(DB_PATH, 'utf8'); const p = JSON.parse(raw); if (p && typeof p === 'object') DB = Object.assign(DB, p); } catch (e) { /* first run */ } }
@@ -153,6 +162,42 @@ function deliverMissed(ws) {
   if (!mc.length) return;
   delete DB.missedCalls[ws.user]; saveDB();
   ws.send(JSON.stringify({ t: 'missed', calls: mc }));
+}
+const displayName = n => (DB.users[n] && DB.users[n].display) || n;
+/* ---------------- Web Push (free): true push notifications even when the
+   tab is fully closed. The browser push service (Google FCM / Mozilla /
+   Apple) delivers the push to the device; the service worker shows it.
+   Setup (free, once): generate VAPID keys with `npx web-push generate-vapid-keys`
+   and set VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY / VAPID_SUBJECT in Render.
+   Without the keys, push is simply disabled — missed calls are still
+   recorded and shown on next open (the previous fallback). */
+let webpushLib = null, pushEnabled = false;
+function initPush() {
+  if (!E.VAPID_PUBLIC_KEY || !E.VAPID_PRIVATE_KEY) { console.log('Chatly push: VAPID keys not set — closed-tab push disabled (missed calls still recorded). Generate keys: npx web-push generate-vapid-keys'); return; }
+  try {
+    webpushLib = require('web-push');
+    webpushLib.setVapidDetails(E.VAPID_SUBJECT || 'mailto:chatly@example.com', E.VAPID_PUBLIC_KEY, E.VAPID_PRIVATE_KEY);
+    pushEnabled = true;
+    console.log('Chatly push: Web Push enabled');
+  } catch (e) { console.warn('Chatly push: web-push unavailable (' + e.message + ') — closed-tab push disabled'); }
+}
+async function sendPushToUser(user, payload) {
+  if (!pushEnabled || !webpushLib) return false;
+  DB.pushSubs = (DB.pushSubs && typeof DB.pushSubs === 'object') ? DB.pushSubs : {};
+  const subs = Array.isArray(DB.pushSubs[user]) ? DB.pushSubs[user] : [];
+  if (!subs.length) return false;
+  const body = JSON.stringify(payload);
+  let sent = false, changed = false;
+  const keep = [];
+  for (const sub of subs) {
+    try { await webpushLib.sendNotification(sub, body); sent = true; keep.push(sub); }
+    catch (e) {
+      if (e && (e.statusCode === 410 || e.statusCode === 404)) { changed = true; /* expired/uninstalled subscription: drop it */ }
+      else { keep.push(sub); console.warn('Chatly push failed for ' + user + ': ' + (e && (e.message || e.statusCode))); }
+    }
+  }
+  if (changed) { if (keep.length) DB.pushSubs[user] = keep; else delete DB.pushSubs[user]; saveDB(); }
+  return sent;
 }
 function syncFriends(a, b, event) {
   for (const u of [a, b]) if (u) sendToUser(u, Object.assign(friendsPayload(u), { event: event || 'sync', peer: u === a ? b : a }));
@@ -336,18 +381,45 @@ const server = http.createServer(async (q, r) => {
         "self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(['/','/manifest.webmanifest','/icon.svg'])).then(()=>self.skipWaiting()));});",
         "self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});",
         "self.addEventListener('fetch',e=>{if(e.request.method!=='GET')return;const u=new URL(e.request.url);if(u.pathname.startsWith('/api/'))return;e.respondWith(fetch(e.request).then(r=>{const c=r.clone();caches.open(CACHE).then(x=>x.put(e.request,c));return r;}).catch(()=>caches.match(e.request).then(r=>r||caches.match('/'))));});",
-        "self.addEventListener('push',e=>{let d={title:'Chatly',body:'New message'};try{d=Object.assign(d,e.data?e.data.json():{});}catch(_){if(e.data)d.body=e.data.text();}e.waitUntil(self.registration.showNotification(d.title,{body:d.body,icon:'/icon.svg',badge:'/icon.svg',tag:d.tag||'chatly',data:{url:d.url||'/'}}));});",
-        "self.addEventListener('notificationclick',e=>{e.notification.close();const url=(e.notification.data&&e.notification.data.url)||'/';e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(cs=>{for(const c of cs){if('focus' in c)return c.focus();}return clients.openWindow(url);}));});"
+        "self.addEventListener('push',e=>{let d={title:'Chatly',body:'New message'};try{d=Object.assign(d,e.data?e.data.json():{});}catch(_){if(e.data)d.body=e.data.text();}const opts={body:d.body,icon:'/icon.svg',badge:'/icon.svg',tag:d.tag||'chatly',data:{url:d.url||'/',type:d.type||'message',from:d.from||null},requireInteraction:d.type==='call',vibrate:d.type==='call'?[200,100,200,100,200]:undefined};if(Array.isArray(d.actions))opts.actions=d.actions;e.waitUntil(self.registration.showNotification(d.title,opts));});",
+        "self.addEventListener('notificationclick',e=>{e.notification.close();const data=e.notification.data||{};if(e.action==='decline')return;const url=data.url||'/';e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(cs=>{for(const c of cs){try{c.postMessage({type:'chatly-push-open',push:data},new URL(c.url).origin);}catch(_){}if('focus' in c)return c.focus();}return clients.openWindow(url);}));});"
       ].join('\n'));
     }
     // --- public config ---
-    if (u.pathname === '/api/config' && q.method === 'GET') return sendJSON(r, 200, { google: !!googleClientId(), googleClientId: googleClientId(), requireGoogle: E.REQUIRE_GOOGLE === '1', features: { stories: true, pwa: true, googleUsernameChoice: true } });
+    if (u.pathname === '/api/config' && q.method === 'GET') return sendJSON(r, 200, { google: !!googleClientId(), googleClientId: googleClientId(), requireGoogle: E.REQUIRE_GOOGLE === '1', vapidPublicKey: E.VAPID_PUBLIC_KEY || null, push: pushEnabled, features: { stories: true, pwa: true, googleUsernameChoice: true } });
     // --- Google Client ID: env vars ONLY. It must never be settable through an
     // unauthenticated API call — before this fix, any visitor could point
     // sign-in at their own Google project. Set GOOGLE_CLIENT_ID in the
     // Render dashboard (or render.yaml) and redeploy. ---
     if (u.pathname === '/api/config/google' && q.method === 'POST') {
       return sendJSON(r, 400, { error: 'Google Client ID is managed by the GOOGLE_CLIENT_ID environment variable. Set it in the Render dashboard (or render.yaml) and redeploy.' });
+    }
+    // --- Web Push subscription (free). The VAPID *public* key is public by
+    // design — the client needs it to subscribe. Subscriptions are stored
+    // in the DB (MongoDB/db.json) like everything else, max 5 devices/user.
+    if (u.pathname === '/api/push/vapid-public-key' && q.method === 'GET') return sendJSON(r, 200, { vapidPublicKey: E.VAPID_PUBLIC_KEY || null, enabled: pushEnabled });
+    if (u.pathname === '/api/push/subscribe' && q.method === 'POST') {
+      const body = await readBody(q); const a = authOf(q, body);
+      if (!a) return sendJSON(r, 401, { error: 'Sign in first.' });
+      const sub = body.subscription;
+      if (!sub || typeof sub.endpoint !== 'string' || !sub.endpoint.startsWith('https://') || !sub.keys || typeof sub.keys.p256dh !== 'string' || typeof sub.keys.auth !== 'string') return sendJSON(r, 400, { error: 'Invalid push subscription.' });
+      DB.pushSubs = DB.pushSubs || {};
+      const list = Array.isArray(DB.pushSubs[a.user.name]) ? DB.pushSubs[a.user.name] : [];
+      const clean = { endpoint: sub.endpoint.slice(0, 500), keys: { p256dh: String(sub.keys.p256dh).slice(0, 200), auth: String(sub.keys.auth).slice(0, 200) }, updated: Date.now() };
+      const idx = list.findIndex(x => x.endpoint === clean.endpoint);
+      if (idx >= 0) list[idx] = clean; else list.push(clean);
+      DB.pushSubs[a.user.name] = list.slice(-5);
+      saveDBNow();
+      return sendJSON(r, 200, { ok: true, push: pushEnabled });
+    }
+    if (u.pathname === '/api/push/unsubscribe' && q.method === 'POST') {
+      const body = await readBody(q); const a = authOf(q, body);
+      if (!a) return sendJSON(r, 401, { error: 'Sign in first.' });
+      DB.pushSubs = DB.pushSubs || {};
+      if (body.endpoint) DB.pushSubs[a.user.name] = (DB.pushSubs[a.user.name] || []).filter(x => x.endpoint !== body.endpoint);
+      else delete DB.pushSubs[a.user.name];
+      saveDB();
+      return sendJSON(r, 200, { ok: true });
     }
     // --- Google sign-in with an ID token (Google Identity Services) ---
     if (u.pathname === '/api/auth/google' && q.method === 'POST') {
@@ -446,6 +518,7 @@ const server = http.createServer(async (q, r) => {
         // Persisted guest name claim + stored missed calls.
         if (DB.guestClaims && DB.guestClaims[old]) { DB.guestClaims[name] = DB.guestClaims[old]; delete DB.guestClaims[old]; claims.set(name, claims.get(old)); claims.delete(old); }
         if (DB.missedCalls && DB.missedCalls[old]) { const mc = DB.missedCalls[old]; for (const x of mc) { if (x.from === old) x.from = name; if (x.room) x.room = x.room.split(':').map(p => p === old ? name : p).join(':'); } DB.missedCalls[name] = mc; delete DB.missedCalls[old]; }
+        if (DB.pushSubs && DB.pushSubs[old]) { DB.pushSubs[name] = DB.pushSubs[old]; delete DB.pushSubs[old]; }
         if (DB.blockedBy[old]) { DB.blockedBy[name] = DB.blockedBy[old]; delete DB.blockedBy[old]; }
         for (const k of Object.keys(DB.blockedBy)) DB.blockedBy[k] = DB.blockedBy[k].map(x => x === old ? name : x);
         known.delete(old); known.add(name);
@@ -589,9 +662,24 @@ function broadcastMembers(room) {
   for (const c of set) if (c.readyState === 1) c.send(payload);
 }
 const leaveAll = ws => { for (const s of rooms.values()) s.delete(ws); };
-const ice = () => { const l = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+/* ICE servers.
+   Free public STUN servers only discover your public address (no media
+   relay, no credentials needed) — Google + Cloudflare + stunprotocol.org.
+   Media relay needs TURN:
+   - Default (free, shared): OpenRelay (metered.ca) — a free public TURN
+     project, best effort: shared with everyone, can be slow or blocked.
+   - Your own TURN (free): run coturn on an Oracle Cloud Always Free VM —
+     see coturn/README.md. Then set TURN_URL/TURN_USER/TURN_PASS and it is
+     used instead of OpenRelay. */
+const ice = () => { const l = [{ urls: [
+  'stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302',
+  'stun:stun2.l.google.com:19302', 'stun:stun3.l.google.com:19302',
+  'stun:stun4.l.google.com:19302',
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.stunprotocol.org:3478'
+]}];
   if (E.TURN_URL) l.push({ urls: [E.TURN_URL], username: E.TURN_USER, credential: E.TURN_PASS });
-  else l.push({ urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' }); // public shared relay, best effort
+  else l.push({ urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp', 'turns:openrelay.metered.ca:443'], username: 'openrelayproject', credential: 'openrelayproject' }); // public shared relay, best effort
   return l; };
 wss.on('connection', ws => {
   ws.alive = true; ws.on('pong', () => ws.alive = true);
@@ -789,7 +877,9 @@ wss.on('connection', ws => {
         if (other && isBlockedBy(other, ws.user)) { ws.send(JSON.stringify({ t: 'not-delivered', room, id: m.id })); return; }
         if (other && !areFriends(ws.user, other)) { ws.send(JSON.stringify({ t: 'friend-required', room, peer: other, id: m.id, state: friendState(ws.user, other) })); return; } }
       for (const c of set) if (c !== ws && c.readyState === 1) c.send(JSON.stringify(m));
-      if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !online(other)) { const l = queue.get(other) || []; if (l.length < 200) l.push(m); queue.set(other, l); } }
+      if (room.startsWith('dm:')) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !online(other)) { const l = queue.get(other) || []; if (l.length < 200) l.push(m); queue.set(other, l);
+        // True push for the new message even with the tab fully closed.
+        sendPushToUser(other, { title: displayName(ws.user), body: String(m.text || '').slice(0, 120) || '📷 صورة', tag: 'msg:' + room, type: 'message', from: ws.user, room, url: '/?chat=' + encodeURIComponent(ws.user) }); } }
       ws.send(JSON.stringify({ t: 'sent', room, id: m.id }));
     } else if (['typing', 'react', 'dlv', 'del', 'sig', 'read', 'edit'].includes(m.t)) {
       if (room.startsWith('dm:') && ['typing', 'react', 'edit', 'sig'].includes(m.t)) { const other = room.split(':').slice(1).find(n => n !== ws.user); if (other && !areFriends(ws.user, other)) { if (m.t === 'sig') ws.send(JSON.stringify({ t: 'friend-required', room, peer: other, state: friendState(ws.user, other) })); return; } }
@@ -798,7 +888,10 @@ wss.on('connection', ws => {
         // Missed call: the callee is offline, so record it and deliver it
         // as a "missed call" entry when they next connect.
         const other = room.split(':').slice(1).find(n => n !== ws.user);
-        if (other && !online(other)) { DB.missedCalls = DB.missedCalls || {}; const arr = DB.missedCalls[other] || []; arr.push({ from: ws.user, room, video: !!m.video, ts: Date.now() }); if (arr.length > 50) arr.splice(0, arr.length - 50); DB.missedCalls[other] = arr; saveDB(); }
+        if (other && !online(other)) { DB.missedCalls = DB.missedCalls || {}; const arr = DB.missedCalls[other] || []; arr.push({ from: ws.user, room, video: !!m.video, ts: Date.now() }); if (arr.length > 50) arr.splice(0, arr.length - 50); DB.missedCalls[other] = arr; saveDB();
+          // True push even with the tab fully closed (Web Push). The service
+          // worker shows it with Accept/Decline; Accept opens the chat.
+          sendPushToUser(other, { title: 'Chatly', body: (m.video ? '📹 مكالمة فيديو واردة من ' : '📞 مكالمة صوتية واردة من ') + displayName(ws.user), tag: 'call:' + room, type: 'call', from: ws.user, room, video: !!m.video, url: '/?chat=' + encodeURIComponent(ws.user), actions: [{ action: 'accept', title: 'رد' }, { action: 'decline', title: 'رفض' }] }); }
       }
       m.from = ws.user;
       // Targeted signaling (m.to): used for the second room-call accept so
@@ -812,6 +905,7 @@ wss.on('connection', ws => {
 setInterval(() => wss.clients.forEach(c => { if (!c.alive) return c.terminate(); c.alive = false; c.ping(); }), 30000);
 async function boot() {
   await loadStore(); // MongoDB Atlas when MONGODB_URI is set, else db.json
+  initPush(); // Web Push (free) when VAPID keys are set; otherwise disabled, missed calls still work
   server.listen(E.PORT || 8080, () => console.log('Chatly server listening on port ' + (E.PORT || 8080)));
 }
 boot();
