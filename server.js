@@ -93,7 +93,7 @@ const sha = x => crypto.createHash('sha256').update(String(x)).digest('hex');
 const base = () => (E.PUBLIC_URL || '').replace(/\/$/, '');
 const googleClientId = () => E.GOOGLE_CLIENT_ID || null; // env only — never from the API (see /api/config/google below)
 const rid = () => crypto.randomBytes(12).toString('hex');
-const cleanName = s => String(s || '').toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 30);
+const cleanName = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}._-]/gu, '').slice(0, 30);
 function hashPass(pw, salt) { return crypto.scryptSync(String(pw), salt, 64).toString('hex'); }
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // sessions expire after 30 days
 function newSession(user, ua) {
